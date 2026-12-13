@@ -556,7 +556,8 @@ not require importing its Python package.
 timeouts, dead plan aliases), all seven data-source tools on `PATH` (and OpenUsage.ai
 loopback HTTP when the CLI is missing), and a light **version probe**
 (`cswap --version`, `codexbar -V`, `caut --version`, `caam --version`, `tokscale --version`). It does
-**not** call usage APIs or verify login sessions.
+**not** call usage APIs or verify login sessions. Quota reports also warn on stderr
+about ignored top-level settings, including a `[budgets.*]` table.
 
 ## What “use it or lose it” means
 

@@ -1392,6 +1392,13 @@ def _known_pool_families() -> frozenset[str]:
     return frozenset(names | {"gemini_argon", "fable", "opus", "sonnet", "haiku"})
 
 
+def unknown_top_level_config_warnings(config: Mapping[str, Any]) -> list[str]:
+    """Report top-level settings that aiuse ignores."""
+    return [
+        f"warning: unknown top-level config key {key!r} (ignored)" for key in config if key not in KNOWN_TOP_LEVEL_KEYS
+    ]
+
+
 def validate_config(config: dict[str, Any] | None) -> list[str]:
     """Return human-readable config problems/warnings (empty = clean).
 
@@ -1399,11 +1406,7 @@ def validate_config(config: dict[str, Any] | None) -> list[str]:
     Severity is encoded in the message prefix: ``error:`` vs ``warning:``.
     """
     cfg = config or {}
-    issues: list[str] = []
-
-    for key in cfg:
-        if key not in KNOWN_TOP_LEVEL_KEYS:
-            issues.append(f"warning: unknown top-level config key {key!r} (ignored)")
+    issues = unknown_top_level_config_warnings(cfg)
 
     timeouts = cfg.get("timeouts")
     if timeouts is not None and not isinstance(timeouts, dict):

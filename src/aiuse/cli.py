@@ -34,6 +34,7 @@ from aiuse.config import (
     load_config,
     requested_providers,
     timeout_for,
+    unknown_top_level_config_warnings,
     validate_config,
 )
 from aiuse.models import OPERATOR_APPROVAL_NOTICE, Snapshot, Urgency, UseOrLoseAlert, provider_display_name
@@ -618,10 +619,7 @@ def _main_inner(argv: list[str] | None = None) -> int:
         return _run_usage_sources(args)
     if getattr(args, "update_cache", False):
         return _run_update_cache(args)
-    config = load_config(args.config)
-    _apply_cli_overrides(config, args)
-    for warning in selection_warnings(config):
-        print(warning, file=sys.stderr)
+    config = _load_cli_config(args)
 
     if getattr(args, "watch", False):
         return _run_watch(args, config)
@@ -654,7 +652,8 @@ def _main_inner(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    analysis_cfg = config.get("analysis") if isinstance(config.get("analysis"), dict) else {}
+    analysis_value = config.get("analysis")
+    analysis_cfg = analysis_value if isinstance(analysis_value, dict) else {}
     ledger_sample = None
     if should_persist_snapshots(analysis_cfg):
         # A token-ledger reading taken beside the snapshot (see aiuse.ledger).
@@ -1319,10 +1318,7 @@ def _run_available(args: argparse.Namespace) -> int:
     from aiuse.models import canonical_provider, parse_dt, utcnow
     from aiuse.timefmt import format_as_of
 
-    config = load_config(args.config)
-    _apply_cli_overrides(config, args)
-    for warning in selection_warnings(config):
-        print(warning, file=sys.stderr)
+    config = _load_cli_config(args)
     requested = requested_providers(config)
     filtered = requested is not None or selection_active(config)
 
@@ -1330,7 +1326,8 @@ def _run_available(args: argparse.Namespace) -> int:
         key = canonical_provider(provider)
         return (requested is None or key in requested) and blocked_reason(config, key) is None
 
-    analysis_cfg = config.get("analysis") if isinstance(config.get("analysis"), dict) else {}
+    analysis_value = config.get("analysis")
+    analysis_cfg = analysis_value if isinstance(analysis_value, dict) else {}
     try:
         threshold = float(analysis_cfg.get("fresh_threshold_seconds") or FRESH_THRESHOLD_SECONDS_DEFAULT)
     except (TypeError, ValueError):
@@ -1558,10 +1555,7 @@ def _run_show_selection(args: argparse.Namespace) -> int:
     ``--show-included`` previews that list as the ``--include`` (replacing any
     given): the set with it added, still honouring ``--exclude`` and the config.
     """
-    config = load_config(args.config)
-    _apply_cli_overrides(config, args)
-    for warning in selection_warnings(config):
-        print(warning, file=sys.stderr)
+    config = _load_cli_config(args)
     shown: list[tuple[str, list[str]]] = []
     if args.show_included is not None:
         view = config
@@ -1576,6 +1570,15 @@ def _run_show_selection(args: argparse.Namespace) -> int:
     for label, names in shown:
         print((f"{label}: " if len(shown) > 1 else "") + ",".join(names))
     return EXIT_OK
+
+
+def _load_cli_config(args: argparse.Namespace) -> dict[str, Any]:
+    config = load_config(args.config)
+    warnings = unknown_top_level_config_warnings(config)
+    _apply_cli_overrides(config, args)
+    for warning in warnings + selection_warnings(config):
+        print(warning, file=sys.stderr)
+    return config
 
 
 def _apply_cli_overrides(config: dict[str, Any], args: argparse.Namespace) -> None:
