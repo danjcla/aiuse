@@ -291,18 +291,24 @@ def _parse_widget_snapshot_entry(entry: dict[str, Any], *, age_seconds: float) -
                 w_dict["windowMinutes"] = _KIND_MINUTES[kind]
         extra_windows.append({"title": r.get("title"), "id": r.get("id"), "window": w_dict})
 
+    usage: dict[str, Any] = {
+        "primary": primary,
+        "secondary": secondary,
+        "tertiary": tertiary,
+        "extraRateWindows": extra_windows,
+        "updatedAt": entry.get("updatedAt"),
+        "providerCost": entry.get("providerCost"),
+    }
+    details = entry.get("details")
+    if provider in ("claudeplatform", "claude-platform") and isinstance(details, list):
+        usage["details"] = [
+            section for section in details if isinstance(section, dict) and isinstance(section.get("rows"), list)
+        ]
     row = {
         "provider": entry.get("provider"),
         "source": "widget-snapshot",
         "account": entry.get("quotaOwnerKey"),
-        "usage": {
-            "primary": primary,
-            "secondary": secondary,
-            "tertiary": tertiary,
-            "extraRateWindows": extra_windows,
-            "updatedAt": entry.get("updatedAt"),
-            "providerCost": entry.get("providerCost"),
-        },
+        "usage": usage,
         "credits": {
             "remaining": entry.get("creditsRemaining"),
         },
@@ -870,8 +876,7 @@ def _live_omp_supplement(
 ) -> list[AccountUsage]:
     """The ``omp`` row for a cache-served run.
 
-    Claude Platform API credits are not in the widget snapshot, so when the
-    cache is used and there is no ``omp`` row yet, issue one live
+    When the widget snapshot lacks usable Claude Platform credits, issue one live
     ``codexbar usage --provider claudeplatform`` (through the query gate).
     Best-effort: failure leaves the run without ``omp`` rather than failing
     cached rows.
@@ -1951,7 +1956,7 @@ def _omp_from_claudeplatform_row(row: dict[str, Any]) -> AccountUsage | None:
                     if isinstance(item, dict) and "this month" in str(item.get("label") or "").casefold():
                         val = str(item.get("value") or "").strip().lstrip("$").replace(",", "")
                         month_spent = _f(val)
-        notes = [f"Live Claude Platform prepaid balance fetched by CodexBar via {source_tag}."]
+        notes = [f"Claude Platform prepaid balance from CodexBar via {source_tag}."]
         if month_spent is not None:
             notes.append(f"This month (UTC) spend: ${month_spent:.2f}.")
         return AccountUsage(
@@ -1995,7 +2000,7 @@ def _omp_from_claudeplatform_row(row: dict[str, Any]) -> AccountUsage | None:
         requires_operator_approval=False,
         credits_label="Claude API credits",
         notes=[
-            f"Live data fetched by CodexBar Claude Platform via {source_tag}.",
+            f"Claude Platform usage from CodexBar via {source_tag}.",
             "Claude API credits: monthly Console subscription grant (Ultra/Max/Team); "
             "not claude.ai cloud-session credits or API tier spend caps.",
         ],

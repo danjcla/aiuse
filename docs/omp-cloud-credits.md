@@ -131,9 +131,13 @@ only.
 
 ## Rate-window gate, cache, disabling
 
-Unchanged from prior docs: shared Claude quota can rate-gate omp; durable latch
-in `rate-gates.json`; widget cache triggers a live `claudeplatform` query;
-`[disabled_services] omp` skips the row.
+Shared Claude quota can rate-gate omp. The latch is stored in
+`rate-gates.json`. Cache-served runs use a fresh Claude Platform widget entry
+when it contains a usable balance for the configured organization. CodexBar
+[v0.77.0](https://github.com/steipete/CodexBar/releases/tag/v0.77.0) added
+widget detail sections, which can carry subscription grant amounts and expiry.
+Older or incomplete snapshots can still trigger the guarded live
+`claudeplatform` query. `[disabled_services] omp` skips the row.
 
 ## Related
 

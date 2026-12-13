@@ -243,6 +243,40 @@ def test_collect_codexbar_with_cache(tmp_path: Path):
     assert accounts[0].provider == "codex"
 
 
+def test_widget_claudeplatform_details_supply_omp_without_live_usage(monkeypatch, tmp_path: Path):
+    now = datetime.now(timezone.utc).isoformat()
+    entry = {
+        "provider": "claudeplatform",
+        "updatedAt": "2026-11-04T13:00:00Z",
+        "details": [
+            {"title": "Other credit grants", "rows": 1},
+            {
+                "title": "Other credit grants",
+                "rows": [
+                    {
+                        "label": "API credit (Ultra)",
+                        "value": "$0.00 of $200.00 left",
+                        "secondaryValue": "Expires Nov 6 (UTC)",
+                    }
+                ],
+            },
+        ],
+    }
+    file_path = tmp_path / "widget-snapshot.json"
+    file_path.write_text(json.dumps({"generatedAt": now, "entries": [entry]}), encoding="utf-8")
+
+    def refuse_query(*_args, **_kwargs):
+        raise AssertionError("a parsed widget grant should satisfy the cache-only request")
+
+    monkeypatch.setattr("aiuse.collectors.codexbar._query_providers", refuse_query)
+    (account,) = collect_codexbar(cache_path=file_path, use_cache=True, providers=["omp"])
+    assert account.provider == "omp"
+    assert account.balance_usd == 0.0
+    assert account.windows[0].refill_capacity == 200.0
+    assert account.expires_at == datetime(2026, 11, 6, tzinfo=timezone.utc)
+    assert account.collected_at == datetime(2026, 11, 4, 13, tzinfo=timezone.utc)
+
+
 def test_explicit_cache_provider_list_skips_catalog_discovery(monkeypatch, tmp_path: Path):
     """``codexbar config providers`` must not run for a narrow cache-only request."""
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
