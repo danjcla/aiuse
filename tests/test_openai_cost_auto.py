@@ -2,6 +2,7 @@
 
 import json
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -356,12 +357,11 @@ with QueryGate('crash-proof', min_interval=900, wait=0, directory=Path(sys.argv[
     gate.reserve('openai_cost')
     os._exit(73)
 """
-    import os
-
     result = subprocess.run(
         [sys.executable, "-c", code, str(directory)],
         timeout=10,
-        env=dict(os.environ, PYTHONPATH=str(__import__("pathlib").Path(oc.__file__).resolve().parents[1])),
+        # Import this checkout without replacing Nix's dependency search path.
+        cwd=Path(oc.__file__).resolve().parents[1],
     )
     assert result.returncode == 73
     monkeypatch.setattr(throttle, "utcnow", utcnow)
