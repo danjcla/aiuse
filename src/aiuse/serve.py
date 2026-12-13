@@ -537,6 +537,7 @@ def _snapshot_from_accounts_dict(snap: dict[str, Any]) -> Snapshot:
                 requires_operator_approval=bool(row.get("requires_operator_approval", False)),
                 credits_label=row.get("credits_label"),
                 rate_gated_by=row.get("rate_gated_by"),
+                credit_estimate=row.get("credit_estimate") if isinstance(row.get("credit_estimate"), dict) else None,
                 api_key_pool=row.get("api_key_pool") if isinstance(row.get("api_key_pool"), dict) else None,
                 bedrock_billing=row.get("bedrock_billing"),
                 error=row.get("error"),
