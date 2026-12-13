@@ -63,6 +63,10 @@
 # http_url = "http://127.0.0.1:10546"
 # http_token = ""
 
+# Opt-in: grant-derived OpenAI balance refresh, external OPENAI_ADMIN_KEY injection only.
+[collectors.openai_cost]
+enabled = false
+
 [collectors.tokscale]
 # tokscale usage collector caching (respects use_cache and max_cache_age_seconds).
 # enabled = true

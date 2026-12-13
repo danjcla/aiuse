@@ -827,6 +827,9 @@ class AccountUsage:
     # Never a QuotaWindow: pace and use-or-lose must not treat it as plan %.
     context_usage: ContextUsage | None = None
 
+    # Spend-derived estimate for a Pi OpenAI grant.
+    credit_estimate: dict[str, Any] | None = None
+
     def to_dict(self) -> dict[str, Any]:
         family_hint = (
             "openai_api" if (canonical_provider(self.provider) == "omp" and self.source == "omp_models_yml") else None
@@ -868,6 +871,8 @@ class AccountUsage:
             d["ai_notice"] = OPERATOR_APPROVAL_NOTICE
         if self.credits_label:
             d["credits_label"] = self.credits_label
+        if self.credit_estimate is not None:
+            d["credit_estimate"] = dict(self.credit_estimate)
         if self.bedrock_billing is not None:
             d["bedrock_billing"] = dict(self.bedrock_billing)
         if self.rate_gated_by is not None:
