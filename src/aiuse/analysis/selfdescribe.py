@@ -29,6 +29,7 @@ from aiuse.analysis.floors import (
     has_pool_family_rule,
     resolve_floor,
 )
+from aiuse.analysis.monthly_budgets import BUDGET_FIELDS, apply_monthly_budgets, pool_budget
 from aiuse.analysis.pace import (
     cursor_breakdown_window,
     format_pace,
@@ -60,7 +61,7 @@ from aiuse.models import (
 )
 from aiuse.timefmt import format_as_of, format_clock, format_lead
 
-SCHEMA_VERSION = "1.9"
+SCHEMA_VERSION = "1.10"
 
 # state thresholds on remaining_percent
 EXHAUSTED_BELOW = 1.0  # remaining <= 1 -> exhausted
@@ -143,6 +144,8 @@ SEMANTICS: dict[str, Any] = {
     "unavailable": "--available only: one item per routing entry that is NOT usable_now and is neither operator-excluded (those are dropped here; `excluded` holds only usable pools, so an excluded pool that is also unusable is listed in neither array) nor a hidden ceiling (total) row; the pools missing from 'available' because they are empty or blocked, so a consumer can tell 'empty until Monday' from 'not reported'. Item {provider, account, pool_family, pool_id (when the entry has one), reason, binding_window (here: the depleted window that resets LAST, not the least-headroom window that binding_window means on available[] entries and accounts[]), available_at, headroom_percent, then state / refusal_kind / operator_action_required on a blocked pool (an operator action, not a re-collect, clears it), floor_percent, floor_basis, headroom_above_floor_percent, plus refreshable_at / refresh_blocked_by_gate / gate_remaining_seconds when the reading is stale and gated, and rate_gated_by when set}; soonest available_at first, nulls last. Additive, schema 1.8; [] when every pool is usable. Never route to an item before its available_at (null: read `recovery`: top_up = prepaid balance that never resets by itself, only adding funds restores it; unknown = re-collect with --live; operator = a blocked pool with operator_action_required, which only the operator clears)",
     "recovery": "on an unavailable item (schema 1.9): what a null available_at means. reset (available_at names the time) | top_up (every undated depleted window is a prepaid balance, pool_family openai_api or a prepaid_balance/payg_api account such as Venice: it never resets by itself, only adding funds restores it, and re-collecting changes nothing) | operator (a blocked pool only the operator clears) | unknown (no reset time and no prepaid basis: re-collect with --live)",
     "unavailable_reason": "unavailable item reason, the first that holds: rate_gated (omp while the shared Claude window is exhausted, rate_gated_by names it; or an API key blocked until a known time) | exhausted (a window with <= 1% left, or marked exhausted or blocked, including a spent Cursor monthly ceiling) | near_empty (a window under 5% left, none exhausted: work cannot finish on it) | no_reading (no usable measurement: every window unknown, or the reading is frozen); the item's available_at is when the whole pool is usable again",
+    "budget_usd": "configured monthly USD cap on a pool. consumed_usd and budget_remaining_usd are null until a current, complete, account-bound counter is available. Pools with a configured cap and unknown or spent budget are unavailable",
+    "budget_basis": "caller_counter for measured spend, config when only the cap is known. The UTC month start and the coverage timestamp are budget_period_start and budget_observed_at",
     "floor_percent": "advisory headroom floor for a consumer, on every --available entry (available and unavailable), schema 1.8: clamp(reserve_usd / plan_monthly_price * 100, min_percent, max_percent) rounded to 1 decimal, plan_monthly_price from the account's [plans.<provider>] monthly_price; defaults reserve_usd 10.0, min 2.0, max 20.0 (a $199.99 plan gives 5.0, a $20 plan 20.0 via the cap); default_percent (10.0) when no positive numeric plan price is known (none, 0 or non-numeric) or the pool is prepaid (openai_api: the plan price does not price a dollar balance; override with [floors.pool_families.<family>]). headroom_percent, usable_now and the 5% near-empty rule are unchanged: a pool below its floor is still usable_now",
     "floor_basis": "where floor_percent came from: reserve_usd (the formula, with the default reserve_usd or a provider's own) | config (a [floors.providers.<provider>] or [floors.pool_families.<family>] percent fixed it) | default (no positive numeric plan price known, or a prepaid pool such as openai_api, so default_percent)",
     "floor_by_pool_family": "account level, only when one of its pool families has its own floor rule (a [floors.pool_families.<family>] override or a prepaid family such as openai_api): {pool_family: {floor_percent, floor_basis}}; the routing entries of those families take their floor from it, the account's floor_percent stays for its other pools",
@@ -1241,7 +1244,7 @@ def enrich_snapshot(
             min_frozen_seconds=frozen_s,
             log_dir=acp_log_dir,
         )
-    snap["summary_lines"] = summary_lines(pool_entries(snap))
+    refresh_routing_policy(snap, config, now=now)
     for account in accounts:
         account.pop("_waking_hours_per_day", None)
         account.pop("_argon_proven_absent", None)
@@ -1345,6 +1348,24 @@ def _account_expiry(account: Mapping[str, Any]) -> datetime | None:
                 expiry = parse_dt(window.get("resets_at"))
                 break
     return expiry
+
+
+def refresh_routing_policy(
+    snap: dict[str, Any], config: Mapping[str, Any] | None, *, now: datetime | None = None
+) -> None:
+    """Refresh spend policy independently of the underlying quota sample."""
+    from aiuse.config import operator_gated_pool_families
+
+    now = now or utcnow()
+    accounts = [a for a in snap.get("accounts") or [] if isinstance(a, dict)]
+    gates = operator_gated_pool_families(config)
+    for account in accounts:
+        account.pop("operator_gated_pool_families", None)
+        families = gates.get(canonical_provider(str(account.get("provider") or "")))
+        if families:
+            account["operator_gated_pool_families"] = sorted(families)
+    apply_monthly_budgets(accounts, config, now=now)
+    snap["summary_lines"] = summary_lines(pool_entries(snap, now=now))
 
 
 def burn_before_reset(
@@ -1499,9 +1520,14 @@ def pool_entries(
             by_family.setdefault(family, []).append(window)
             if window.get("models_hint"):
                 hints[family] = str(window["models_hint"])
+        if not by_family and account.get("budget_by_pool_family"):
+            by_family["default"] = []
         for family, windows in by_family.items():
             if family == "on_demand":
                 continue
+            budget = pool_budget(account, family, now)
+            budget_remaining = budget.get("budget_remaining_usd")
+            budget_blocked = bool(budget) and (budget_remaining is None or budget_remaining <= 0)
             model_sublimit = provider == "claude" and family != "default"
             family_has_data = any(str(w.get("state") or "unknown") != "unknown" for w in windows)
             shared = by_family.get("default", []) if model_sublimit else windows
@@ -1529,6 +1555,7 @@ def pool_entries(
             is_blocked = account.get("state") == "blocked" or any(s == "blocked" for s in states)
             if (
                 is_blocked
+                or budget_blocked
                 or any(s == "exhausted" for s in states)
                 or any(window_depleted(w) for w in windows)
                 or frozen
@@ -1555,7 +1582,7 @@ def pool_entries(
             # while the monthly window stayed out until 11-27).
             gate_reset = parse_dt(gate.get("resets_at")) if gate else None
             pending = resets + ceiling_resets + ([gate_reset] if gate_reset is not None else [])
-            if is_blocked or undated_depleted:
+            if budget_blocked or is_blocked or undated_depleted:
                 pool_available: datetime | None = None
             elif pending:
                 pool_available = max(pending)
@@ -1615,7 +1642,15 @@ def pool_entries(
                 floor_percent, floor_basis = own["floor_percent"], own["floor_basis"]
             elif has_pool_family_rule(None, family):
                 floor_percent, floor_basis = resolve_floor(None, provider, monthly_price, family)
-            if details is not None:
+            if details is not None and budget_blocked and not is_blocked:
+                details.append(
+                    {
+                        "reason": "no_reading" if budget_remaining is None else "exhausted",
+                        "binding_window": "monthly budget",
+                        "recovery": "unknown",
+                    }
+                )
+            elif details is not None:
                 details.append(
                     _unavailable_detail(
                         windows=windows,
@@ -1651,7 +1686,9 @@ def pool_entries(
                     "transports": list(account.get("transports") or provider_transports(provider)),
                     "cli_binary": account.get("cli_binary"),
                     "usable_now": usable,
-                    "binding_window": str(binding.get("label") or "") if binding else None,
+                    "binding_window": "monthly budget"
+                    if budget_blocked and not is_blocked
+                    else (str(binding.get("label") or "") if binding else None),
                     "headroom_percent": headroom_percent,
                     "floor_percent": floor_percent,
                     "floor_basis": floor_basis,
@@ -1683,6 +1720,7 @@ def pool_entries(
                     **(
                         {"requires_operator_approval": True, "ai_notice": OPERATOR_APPROVAL_NOTICE}
                         if account.get("requires_operator_approval")
+                        or family in (account.get("operator_gated_pool_families") or [])
                         else {}
                     ),
                     **(
@@ -1712,6 +1750,7 @@ def pool_entries(
                         else {}
                     ),
                     "windows": windows,
+                    **budget,
                 }
             )
         if provider == "claude":
@@ -2044,6 +2083,13 @@ def summary_line(pool: Mapping[str, Any]) -> str:
             line += " " + format_as_of(when)
         if pool.get("stale_reason"):
             line += f" [stale: {pool['stale_reason']}]"
+    if pool.get("budget_usd") is not None:
+        remaining = pool.get("budget_remaining_usd")
+        line += (
+            " [monthly budget: spend unknown]"
+            if remaining is None
+            else f" [monthly budget: ${remaining:.2f} remaining]"
+        )
     if pool.get("requires_operator_approval"):
         line += f" — {OPERATOR_APPROVAL_NOTICE}"
     return line
@@ -2109,6 +2155,11 @@ def unavailable_pools(
                 "headroom_above_floor_percent": entry.get("headroom_above_floor_percent"),
                 **{key: entry[key] for key in _UNAVAILABLE_BLOCKED_KEYS if key in entry},
                 **{key: entry[key] for key in _UNAVAILABLE_GATE_KEYS if key in entry},
+                **{
+                    key: entry[key]
+                    for key in (*BUDGET_FIELDS, "requires_operator_approval", "ai_notice")
+                    if key in entry
+                },
                 **({"rate_gated_by": entry["rate_gated_by"]} if entry.get("rate_gated_by") else {}),
             }
         )

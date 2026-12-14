@@ -33,6 +33,7 @@ from aiuse.config import (
     legacy_services_config_path,
     load_config,
     requested_providers,
+    routing_policy_errors,
     timeout_for,
     unknown_top_level_config_warnings,
     validate_config,
@@ -1574,6 +1575,9 @@ def _run_show_selection(args: argparse.Namespace) -> int:
 
 def _load_cli_config(args: argparse.Namespace) -> dict[str, Any]:
     config = load_config(args.config)
+    errors = routing_policy_errors(config)
+    if errors:
+        raise SystemExit("\n".join(errors))
     warnings = unknown_top_level_config_warnings(config)
     _apply_cli_overrides(config, args)
     for warning in warnings + selection_warnings(config):

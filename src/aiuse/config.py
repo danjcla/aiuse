@@ -28,7 +28,7 @@ from aiuse.models import (
     provider_config_key,
     utcnow,
 )
-from aiuse.provider_select import get_selection, reenabled_by_include
+from aiuse.provider_select import get_selection, known_providers, reenabled_by_include
 
 # Default wall-clock budget for every external CLI subprocess. Tools either
 # return within tens of seconds or hang; long budgets only delay failure.
@@ -493,6 +493,7 @@ KNOWN_TOP_LEVEL_KEYS = frozenset(
         "disabled_services",
         "hidden_pools",
         "operator_gated",
+        "budgets",
         "usage_sources",
         "floors",
         "seats",
@@ -696,6 +697,8 @@ def canonical_operator_gated(config: dict[str, Any] | None) -> dict[str, str]:
         return {}
     gated: dict[str, str] = {}
     for key, value in raw.items():
+        if ":" in str(key):
+            continue
         provider = canonical_provider(str(key).split("/", 1)[0].strip())
         if not provider:
             continue
@@ -704,6 +707,20 @@ def canonical_operator_gated(config: dict[str, Any] | None) -> dict[str, str]:
         elif isinstance(value, str) and value.strip():
             gated[provider] = value.strip()
     return gated
+
+
+def operator_gated_pool_families(config: Mapping[str, Any] | None) -> dict[str, set[str]]:
+    """Pool-scoped gates, independent of the legacy provider-wide rules."""
+    from aiuse.analysis.monthly_budgets import budget_selector
+
+    raw = (config or {}).get("operator_gated")
+    gates: dict[str, set[str]] = {}
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            if isinstance(key, str) and ":" in key and (value is True or isinstance(value, str) and value.strip()):
+                provider, family = budget_selector(key)
+                gates.setdefault(provider, set()).add(family)
+    return gates
 
 
 def _plan_gate_providers(config: Mapping[str, Any] | None) -> frozenset[str]:
@@ -1399,6 +1416,56 @@ def unknown_top_level_config_warnings(config: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def routing_policy_errors(config: Mapping[str, Any]) -> list[str]:
+    """Invalid spend policies fail closed on routing entry points."""
+    from aiuse.analysis.monthly_budgets import amount, budget_selector, counter_path
+
+    issues: list[str] = []
+    budgets = config.get("budgets", {})
+    operators = config.get("operator_gated")
+    providers = set(known_providers(config))
+    families = (_known_pool_families() | {"default"}) - {"total", "on_demand"}
+
+    def valid_selector(key: str) -> bool:
+        provider, family = budget_selector(key)
+        return (
+            provider in providers
+            and family in families
+            and (":" not in key or (key.count(":") == 1 and bool(key.split(":")[1].strip())))
+            and "/" not in key
+        )
+
+    if not isinstance(budgets, Mapping):
+        issues.append("error: budgets must be a mapping")
+    else:
+        selectors = set()
+        for key, entry in budgets.items():
+            if not isinstance(key, str) or not valid_selector(key):
+                issues.append(f"error: budgets.{key} needs a known provider or provider:pool_family")
+                continue
+            selector = budget_selector(key)
+            if selector in selectors:
+                issues.append(f"error: budgets.{key} duplicates another pool selector")
+            selectors.add(selector)
+            if not isinstance(entry, Mapping) or amount(entry.get("monthly_usd")) is None:
+                issues.append(f"error: budgets.{key}.monthly_usd must be a non-negative finite number")
+            elif entry.keys() - {"monthly_usd", "counter_file"}:
+                issues.append(f"error: budgets.{key} accepts only monthly_usd and counter_file")
+            elif "counter_file" in entry and counter_path(entry["counter_file"]) is None:
+                issues.append(f"error: budgets.{key}.counter_file must be an absolute path")
+    if isinstance(operators, Mapping):
+        for key, value in operators.items():
+            if (
+                isinstance(key, str)
+                and ":" in key
+                and (
+                    not valid_selector(key) or not (isinstance(value, bool) or isinstance(value, str) and value.strip())
+                )
+            ):
+                issues.append(f"error: operator_gated.{key} needs a valid pool selector and a reason string or boolean")
+    return issues
+
+
 def validate_config(config: dict[str, Any] | None) -> list[str]:
     """Return human-readable config problems/warnings (empty = clean).
 
@@ -1406,7 +1473,7 @@ def validate_config(config: dict[str, Any] | None) -> list[str]:
     Severity is encoded in the message prefix: ``error:`` vs ``warning:``.
     """
     cfg = config or {}
-    issues = unknown_top_level_config_warnings(cfg)
+    issues = unknown_top_level_config_warnings(cfg) + routing_policy_errors(cfg)
 
     timeouts = cfg.get("timeouts")
     if timeouts is not None and not isinstance(timeouts, dict):

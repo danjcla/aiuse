@@ -46,18 +46,18 @@ def _snapshot():
     return Snapshot(collected_at=now, accounts=[pi, codex])
 
 
-def test_available_json_warns_on_ignored_budget_table(tmp_path, monkeypatch, capsys):
+def test_available_json_warns_on_ignored_table(tmp_path, monkeypatch, capsys):
     cache = history.snapshot_dir()
     cache.mkdir()
     (cache / "latest.json").write_text(json.dumps(_snapshot().to_dict()), encoding="utf-8")
     config = tmp_path / "config.toml"
-    config.write_text("[budgets.openai_api]\nmonthly_usd = 25\n", encoding="utf-8")
+    config.write_text("[future_budgets.openai_api]\nmonthly_usd = 25\n", encoding="utf-8")
     monkeypatch.setattr(credits_override, "load_overrides", lambda *_args, **_kwargs: {})
 
     assert cli.main(["--available", "--json", "--quiet", "--config", str(config)]) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["source"] == "cache"
-    assert "warning: unknown top-level config key 'budgets' (ignored)" in captured.err
+    assert "warning: unknown top-level config key 'future_budgets' (ignored)" in captured.err
 
 
 def test_spend_only_pi_never_has_a_pool_even_with_codex_capacity():
