@@ -411,7 +411,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Retired omp TUI Anthropic API-key pool from ~/.omp/agent/agent.db (disabled by default).
         "omp_agent_db": {"enabled": False},
         # SIPB LLMs (MIT): Opt-in only; unlimited but very slow.
-        "sipb": {"enabled": False, "ignore_expired_certificates": False},
+        "sipb": {"enabled": False},
         # Passive ACP context fill from acp-run JSONL. Not a plan-quota source.
         # max_age_hours drops logs older than this (0 keeps every log).
         "acp": {"enabled": True, "max_age_hours": 168},

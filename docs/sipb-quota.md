@@ -18,7 +18,8 @@ Collector: `sipb`
 
 This collector is **opt-in only** and disabled by default.
 To enable it, set `[collectors.sipb] enabled = true` in your `aiuse/config.toml`.
-If the server's TLS certificate has expired, set `ignore_expired_certificates = true` under `[collectors.sipb]` to allow the collector to proceed with TLS verification disabled.
+Both the public status probe and the authenticated model request require a trusted, unexpired TLS certificate for the server hostname.
+Remove legacy `ignore_expired_certificates` and `verify_ssl` settings from `[collectors.sipb]`. The collector reports a failed probe when TLS verification fails.
 
 The public unauthenticated endpoint is used for the up/down latency probe.
 To list available models, provide an API key using the `MIT_SIPB_API_KEY` environment variable or SecretSpec.

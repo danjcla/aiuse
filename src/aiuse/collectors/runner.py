@@ -394,7 +394,7 @@ def _run_collectors(
         )
     if _enabled(collectors_cfg, "sipb"):
         sipb_cfg = collectors_cfg.get("sipb") if isinstance(collectors_cfg.get("sipb"), dict) else {}
-        ignore_expired = bool(
+        legacy_tls_bypass = bool(
             (sipb_cfg or {}).get("ignore_expired_certificates", False) or not (sipb_cfg or {}).get("verify_ssl", True)
         )
         jobs.append(
@@ -403,7 +403,7 @@ def _run_collectors(
                 partial(
                     collect_sipb,
                     timeout=timeout_for(config, "sipb"),
-                    ignore_expired_certificates=ignore_expired,
+                    ignore_expired_certificates=legacy_tls_bypass,
                 ),
             )
         )
