@@ -85,7 +85,7 @@ def collect_sipb(
     timeout: float = 120.0,
     ignore_expired_certificates: bool = False,
 ) -> list[AccountUsage]:
-    """Collect status from MIT SIPB LLM server."""
+    """Collect SIPB status over verified TLS, including with legacy settings."""
     if env is None:
         env = os.environ
 
@@ -100,14 +100,14 @@ def collect_sipb(
 
     notes = ["SIPB LLMs (MIT): Unlimited quota.", "Slow (shared GPU) — use sparingly / as a last resort."]
 
-    verify = not ignore_expired_certificates
     if ignore_expired_certificates:
-        import urllib3
-
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        notes.append(
+            "The legacy SIPB TLS bypass setting is ignored. "
+            "A trusted, unexpired certificate for the server hostname is required."
+        )
 
     try:
-        resp = requests.get(config_url, timeout=timeout, verify=verify)
+        resp = requests.get(config_url, timeout=timeout, verify=True)
         resp.raise_for_status()
         data = resp.json()
     except requests.RequestException as e:
@@ -127,12 +127,7 @@ def collect_sipb(
 
     # Successfully fetched config, it's UP
     notes.append(f"Server is UP (latency: {latency:.2f}s).")
-    if ignore_expired_certificates:
-        notes.append("Expired TLS certificate ignored by config.")
-
     raw = {"config": data, "status": {"up": True, "latency_s": round(latency, 3)}}
-    if ignore_expired_certificates:
-        raw["status"]["ignore_expired_certificates"] = True
 
     if api_key:
         try:
@@ -140,7 +135,7 @@ def collect_sipb(
                 models_url,
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=timeout,
-                verify=verify,
+                verify=True,
             )
             m_resp.raise_for_status()
             models_data = m_resp.json()

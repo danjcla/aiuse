@@ -1,3 +1,4 @@
+import pytest
 import requests
 
 from aiuse.collectors.sipb import collect_sipb
@@ -91,7 +92,8 @@ def test_sipb_down_503(monkeypatch):
     assert "503 Server Error" in accounts[0].error
 
 
-def test_sipb_authd_success(monkeypatch):
+@pytest.mark.parametrize("legacy_tls_bypass", [False, True])
+def test_sipb_authd_success(monkeypatch, legacy_tls_bypass):
     class MockResponse:
         def __init__(self, json_data, status_code=200):
             self._json_data = json_data
@@ -104,6 +106,7 @@ def test_sipb_authd_success(monkeypatch):
             pass
 
     def mock_get(url, *args, **kwargs):
+        assert kwargs["verify"] is True
         if url.endswith("/config"):
             return MockResponse({"status": True})
         if url.endswith("/models"):
@@ -113,7 +116,10 @@ def test_sipb_authd_success(monkeypatch):
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    accounts = collect_sipb(env={"MIT_SIPB_API_KEY": "fake-test-key"})
+    accounts = collect_sipb(
+        env={"MIT_SIPB_API_KEY": "fake-test-key"},
+        ignore_expired_certificates=legacy_tls_bypass,
+    )
     assert len(accounts) == 1
     assert accounts[0].error is None
     assert any("2 models available" in n for n in accounts[0].notes)
@@ -139,29 +145,23 @@ def test_sipb_verify_default_true(monkeypatch):
     assert calls == [True]
 
 
-def test_sipb_ignore_expired_certificates(monkeypatch):
+def test_sipb_legacy_bypass_keeps_verification_on_failure(monkeypatch):
     calls = []
 
-    class MockResponse:
-        def json(self):
-            return {"status": True}
-
-        def raise_for_status(self):
-            pass
-
     def mock_get(url, *args, **kwargs):
-        calls.append(kwargs.get("verify"))
-        return MockResponse()
+        calls.append((url, kwargs.get("verify"), kwargs.get("headers")))
+        raise requests.exceptions.SSLError("certificate has expired")
 
     monkeypatch.setattr(requests, "get", mock_get)
-    accounts = collect_sipb(env={}, ignore_expired_certificates=True)
+    accounts = collect_sipb(env={"MIT_SIPB_API_KEY": "fake-test-key"}, ignore_expired_certificates=True)
     assert len(accounts) == 1
-    assert calls == [False]
-    assert any("Expired TLS certificate ignored" in n for n in accounts[0].notes)
-    assert accounts[0].raw.get("status", {}).get("ignore_expired_certificates") is True
+    assert calls == [("https://llms-dev-1.mit.edu/api/config", True, None)]
+    assert "certificate has expired" in (accounts[0].error or "")
+    assert any("legacy SIPB TLS bypass setting is ignored" in n for n in accounts[0].notes)
 
 
-def test_runner_passes_ignore_expired_to_sipb(monkeypatch):
+@pytest.mark.parametrize("legacy_config", [{"ignore_expired_certificates": True}, {"verify_ssl": False}])
+def test_runner_passes_legacy_tls_bypass_to_sipb(monkeypatch, legacy_config):
     from aiuse.collectors.runner import _run_collectors
     from aiuse.config import KNOWN_COLLECTOR_KEYS
 
@@ -173,7 +173,7 @@ def test_runner_passes_ignore_expired_to_sipb(monkeypatch):
 
     monkeypatch.setattr("aiuse.collectors.runner.collect_sipb", mock_collect_sipb)
     collectors = {name: {"enabled": False} for name in KNOWN_COLLECTOR_KEYS}
-    collectors["sipb"] = {"enabled": True, "ignore_expired_certificates": True}
+    collectors["sipb"] = {"enabled": True, **legacy_config}
     _run_collectors(
         {
             "collectors": collectors,
