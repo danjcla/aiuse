@@ -191,3 +191,18 @@ def test_available_rejects_misspelled_budget_provider(monkeypatch, capsys):
     with pytest.raises(SystemExit, match="budgets.openai_api needs a known provider"):
         cli.main(["--available", "--json"])
     assert not capsys.readouterr().out
+
+
+def test_budget_and_gate_accept_dynamic_antigravity_family():
+    selector = "antigravity:gemini_carbon"
+    config = {"budgets": {selector: {"monthly_usd": 25}}, "operator_gated": {selector: True}}
+    assert not routing_policy_errors(config)
+    snapshot = _snapshot()
+    snapshot["accounts"][0].update(
+        provider="antigravity", windows=[{"label": "Gemini 4 Carbon weekly", "used_percent": 20}]
+    )
+    enrich_snapshot(snapshot, config=config, now=NOW)
+    [carbon] = unavailable_pools(snapshot, now=NOW)
+    assert carbon["pool_family"] == "gemini_carbon"
+    assert carbon["requires_operator_approval"] is True
+    assert carbon["budget_usd"] == 25

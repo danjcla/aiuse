@@ -23,6 +23,7 @@ from aiuse.models import (
     PROVIDER_ID_ALIASES,
     PROVIDER_TRANSPORTS,
     PROVIDER_VENDORS,
+    SAFE_MODEL_SCOPE_RE,
     canonical_provider,
     parse_dt,
     provider_config_key,
@@ -1419,18 +1420,27 @@ def unknown_top_level_config_warnings(config: Mapping[str, Any]) -> list[str]:
 def routing_policy_errors(config: Mapping[str, Any]) -> list[str]:
     """Invalid spend policies fail closed on routing entry points."""
     from aiuse.analysis.monthly_budgets import amount, budget_selector, counter_path
+    from aiuse.analysis.pace import gemini_frontier_name
 
     issues: list[str] = []
     budgets = config.get("budgets", {})
     operators = config.get("operator_gated")
     providers = set(known_providers(config))
-    families = (_known_pool_families() | {"default"}) - {"total", "on_demand"}
+    families = _known_pool_families() | {"default"}
 
     def valid_selector(key: str) -> bool:
         provider, family = budget_selector(key)
+        gemini_model = family.removeprefix("gemini_")
+        dynamic_gemini = (
+            provider == "antigravity"
+            and family.startswith("gemini_")
+            and gemini_frontier_name(f"Gemini 4 {gemini_model} weekly") == gemini_model
+        )
+        dynamic_claude = provider == "claude" and SAFE_MODEL_SCOPE_RE.fullmatch(family) is not None
         return (
             provider in providers
-            and family in families
+            and family not in {"total", "on_demand"}
+            and (family in families or dynamic_gemini or dynamic_claude)
             and (":" not in key or (key.count(":") == 1 and bool(key.split(":")[1].strip())))
             and "/" not in key
         )
