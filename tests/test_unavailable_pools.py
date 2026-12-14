@@ -274,7 +274,7 @@ def test_envelope_lists_unavailable_beside_available_and_keeps_fresh(tmp_path, c
         ]
     )
     payload = _payload(tmp_path, capsys)
-    assert payload["schema_version"] == "1.9"
+    assert payload["schema_version"] == "1.10"
     assert [p["provider"] for p in payload["available"]] == ["codex"]
     assert payload["excluded"] == []
     (item,) = payload["unavailable"]

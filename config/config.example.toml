@@ -456,3 +456,12 @@ enabled = false
 # validate_config warning (no effect). A [floors.providers.codex] (or omp) override
 # does not reach the prepaid openai_api pool, and aiuse doctor says so unless
 # [floors.pool_families.openai_api] is set: the pool-family default still applies.
+
+# Optional routing policies for individual metered pools.
+# A counter must cover the current UTC month through a fresh observation.
+# [budgets."codex:openai_api"]
+# monthly_usd = 25
+# counter_file = "~/.config/aiuse/openai-spend.json"
+
+# [operator_gated]
+# "cursor:third_party" = true

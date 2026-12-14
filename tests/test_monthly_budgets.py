@@ -1,0 +1,208 @@
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from aiuse import cli, serve
+from aiuse.analysis import history
+from aiuse.analysis.selfdescribe import available_pools, enrich_snapshot, pool_entries, unavailable_pools
+from aiuse.config import canonical_operator_gated, routing_policy_errors
+
+NOW = datetime(2026, 1, 12, 12, tzinfo=timezone.utc)
+SELECTOR = "codex:openai_api"
+
+
+def _snapshot(now=NOW):
+    return {
+        "collected_at": now.isoformat(),
+        "accounts": [
+            {
+                "provider": "codex",
+                "account": "example-account",
+                "source": "codexbar",
+                "windows": [
+                    {"label": "Codex weekly quota", "used_percent": 20},
+                    {"label": "OpenAI API credits", "used_percent": 40},
+                ],
+            }
+        ],
+    }
+
+
+def _write_counter(path, now=NOW, **overrides):
+    record = {
+        "provider": "codex",
+        "pool_family": "openai_api",
+        "account": "example-account",
+        "currency": "USD",
+        "complete": True,
+        "period_start": now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat(),
+        "observed_at": now.isoformat(),
+        "consumed_usd": 12.50,
+        **overrides,
+    }
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _config(counter, **opts):
+    return {"budgets": {SELECTOR: {"monthly_usd": 25, "counter_file": str(counter)}}, **opts}
+
+
+def test_measured_budget_and_operator_gate_are_scoped_in_cli(tmp_path, monkeypatch, capsys):
+    now = datetime.now(timezone.utc)
+    counter = tmp_path / "counter.json"
+    _write_counter(counter, now=now)
+    monkeypatch.setattr(cli, "load_config", lambda _path: _config(counter, operator_gated={SELECTOR: True}))
+    cache = tmp_path / "snapshots"
+    cache.mkdir()
+    monkeypatch.setattr(history, "snapshot_dir", lambda: cache)
+    (cache / "latest.json").write_text(json.dumps(_snapshot(now)), encoding="utf-8")
+
+    assert cli.main(["--available", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    by_family = {row["pool_family"]: row for row in payload["available"]}
+    subscription = by_family["default"]
+    metered = by_family["openai_api"]
+    assert "budget_usd" not in subscription
+    assert "requires_operator_approval" not in subscription
+    assert metered["requires_operator_approval"] is True
+    assert metered["budget_usd"] == 25
+    assert metered["consumed_usd"] == 12.50
+    assert metered["budget_remaining_usd"] == 12.50
+    assert metered["budget_basis"] == "caller_counter"
+    assert metered["headroom_percent"] == 60
+
+    _write_counter(counter, now=now, consumed_usd=25)
+    assert cli.main(["--available", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [row["pool_family"] for row in payload["available"]] == ["default"]
+    metered = payload["unavailable"][0]
+    assert metered["requires_operator_approval"] is True
+    assert metered["reason"] == "exhausted"
+    assert metered["binding_window"] == "monthly budget"
+    assert metered["budget_remaining_usd"] == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"account": "another-account"},
+        {"provider": "pi"},
+        {"pool_family": "default"},
+        {"currency": "EUR"},
+        {"complete": False},
+        {"period_start": "2025-12-01T00:00:00Z"},
+        {"observed_at": "2026-01-12T11:54:59Z"},
+        {"observed_at": "2026-01-12T12:00:01Z"},
+        {"consumed_usd": True},
+        {"consumed_usd": -1},
+    ],
+)
+def test_untrusted_evidence_closes_only_the_configured_pool(tmp_path, overrides):
+    counter = tmp_path / "counter.json"
+    _write_counter(counter, **overrides)
+    snapshot = enrich_snapshot(_snapshot(), config=_config(counter), now=NOW)
+    [metered] = unavailable_pools(snapshot, now=NOW)
+    assert metered["pool_family"] == "openai_api"
+    assert metered["reason"] == "no_reading"
+    assert metered["available_at"] is None
+    assert metered["budget_basis"] == "config"
+    assert metered["consumed_usd"] is None
+    assert metered["budget_remaining_usd"] is None
+    assert next(row for row in pool_entries(snapshot, now=NOW) if row["pool_family"] == "default")["usable_now"]
+
+
+def test_cache_expires_budget_and_config_reload_clears_policy(tmp_path):
+    counter = tmp_path / "counter.json"
+    _write_counter(counter, consumed_usd=0)
+    snapshot = enrich_snapshot(_snapshot(), config=_config(counter, operator_gated={SELECTOR: True}), now=NOW)
+    metered = next(row for row in pool_entries(snapshot, now=NOW) if row["pool_family"] == "openai_api")
+    assert metered["consumed_usd"] == 0
+    assert metered["budget_remaining_usd"] == 25
+    assert unavailable_pools(snapshot, now=NOW + timedelta(minutes=6))[0]["consumed_usd"] is None
+
+    enrich_snapshot(snapshot, config={}, now=NOW)
+    metered = next(row for row in pool_entries(snapshot, now=NOW) if row["pool_family"] == "openai_api")
+    assert "requires_operator_approval" not in metered
+    assert "budget_usd" not in metered
+
+
+def test_counter_does_not_replace_provider_quota(tmp_path):
+    counter = tmp_path / "counter.json"
+    _write_counter(counter)
+    snapshot = _snapshot()
+    snapshot["accounts"][0]["windows"][1]["used_percent"] = 100
+    enrich_snapshot(snapshot, config=_config(counter), now=NOW)
+    [metered] = unavailable_pools(snapshot, now=NOW)
+    assert metered["budget_remaining_usd"] == 12.5
+    assert metered["binding_window"] == "OpenAI API credits"
+
+
+def test_duplicate_accounts_cannot_share_one_counter(tmp_path):
+    counter = tmp_path / "counter.json"
+    _write_counter(counter)
+    snapshot = _snapshot()
+    snapshot["accounts"].extend(_snapshot()["accounts"])
+    enrich_snapshot(snapshot, config=_config(counter), now=NOW)
+    assert len(unavailable_pools(snapshot, now=NOW)) == 2
+    assert all(row["consumed_usd"] is None for row in unavailable_pools(snapshot, now=NOW))
+
+
+def test_budget_for_spend_only_account_does_not_create_usable_pool():
+    snapshot = _snapshot()
+    snapshot["accounts"][0].update(provider="pi", windows=[])
+    enrich_snapshot(snapshot, config={"budgets": {"pi": {"monthly_usd": 25}}}, now=NOW)
+    assert not available_pools(snapshot)
+    [metered] = unavailable_pools(snapshot, now=NOW)
+    assert metered["budget_usd"] == 25
+    assert metered["budget_basis"] == "config"
+
+
+@pytest.mark.parametrize("key", ["openai_api", "codex:", "codex:unrecognized"])
+def test_invalid_budget_selectors_report_errors(key):
+    assert routing_policy_errors({"budgets": {key: {"monthly_usd": 25}}})
+
+
+def test_legacy_provider_and_new_family_gates_are_distinct():
+    config = {"operator_gated": {"cursor:third_party": True, "codex": True}}
+    assert not routing_policy_errors(config)
+    assert canonical_operator_gated(config) == {"codex": "operator gated"}
+
+
+def test_serve_memory_cache_rereads_spend_counter(tmp_path, monkeypatch):
+    now = datetime.now(timezone.utc)
+    counter = tmp_path / "counter.json"
+    _write_counter(counter, now=now)
+    config = _config(counter)
+    state = serve._ServeState(config=config, max_age_seconds=300)
+    monkeypatch.setattr(state, "_from_disk_if_fresh", lambda: None)
+    state._cache = {"snapshot": enrich_snapshot(_snapshot(now), config=config, now=now)}
+    state._cache_overrides_sig = serve._cache_stamp()
+    assert len(available_pools(state.get_payload(refresh=False)["snapshot"])) == 2
+
+    _write_counter(counter, now=now, consumed_usd=26)
+    payload = state.get_payload(refresh=False)["snapshot"]
+    assert [row["pool_family"] for row in available_pools(payload)] == ["default"]
+    assert unavailable_pools(payload)[0]["consumed_usd"] == 26
+
+
+def test_available_rejects_misspelled_budget_provider(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "load_config", lambda _path: {"budgets": {"openai_api": {"monthly_usd": 25}}})
+    with pytest.raises(SystemExit, match="budgets.openai_api needs a known provider"):
+        cli.main(["--available", "--json"])
+    assert not capsys.readouterr().out
+
+
+def test_budget_and_gate_accept_dynamic_antigravity_family():
+    selector = "antigravity:gemini_carbon"
+    config = {"budgets": {selector: {"monthly_usd": 25}}, "operator_gated": {selector: True}}
+    assert not routing_policy_errors(config)
+    snapshot = _snapshot()
+    snapshot["accounts"][0].update(
+        provider="antigravity", windows=[{"label": "Gemini 4 Carbon weekly", "used_percent": 20}]
+    )
+    enrich_snapshot(snapshot, config=config, now=NOW)
+    [carbon] = unavailable_pools(snapshot, now=NOW)
+    assert carbon["pool_family"] == "gemini_carbon"
+    assert carbon["requires_operator_approval"] is True
+    assert carbon["budget_usd"] == 25

@@ -85,6 +85,53 @@ pool's limit too, and `stale_pools` (additive, schema 1.5) names the usable
 entries that are not: do not route on a stale usable entry without
 re-collecting.
 
+## What's new in schema 1.10
+
+Metered routing pools can have a monthly USD budget. The configuration accepts
+`[budgets.<provider>]` for the default pool and
+`[budgets."provider:pool_family"]` for one family of a split provider.
+`monthly_usd` is the configured cap. Set `counter_file` to an absolute local
+JSON path (with optional leading `~`) for independently measured consumption.
+
+The counter writer must publish the complete spend for the exact account and
+pool from the first instant of the UTC month through `observed_at`. Write a
+complete JSON record, then atomically replace the counter file. For example:
+
+```json
+{
+  "provider": "codex",
+  "pool_family": "openai_api",
+  "account": "example-account",
+  "currency": "USD",
+  "complete": true,
+  "period_start": "2026-01-01T00:00:00Z",
+  "observed_at": "2026-01-12T12:00:00Z",
+  "consumed_usd": 12.5
+}
+```
+
+Use the reported account identifier, including case. The counter must name a
+nonempty account and match one unambiguous routing row. Records are valid for
+five minutes and only within their UTC billing month. A missing, stale,
+future, malformed, incomplete or mismatched counter leaves consumption unknown.
+
+Configured pools expose `budget_usd`, `consumed_usd`, `budget_remaining_usd`,
+`budget_basis`, `budget_period_start` and `budget_observed_at` on routing rows
+and under the account's `budget_by_pool_family` in the full snapshot.
+`budget_basis` is `caller_counter` for accepted measurements or `config` for
+a cap alone. With a cap alone, spend, remaining budget and observation time
+are null. These fields are omitted for pools without a configured budget.
+
+A configured pool with unknown spend or zero remaining budget is unavailable.
+The routing row names `monthly budget` as its binding window and needs fresh
+counter evidence before admission. A budget with room still needs usable
+provider quota. The counter is a point-in-time input to routing and does not
+reserve funds for concurrent launches.
+
+A key like `"cursor:third_party" = true` in `[operator_gated]` applies the
+existing `requires_operator_approval` and `ai_notice` fields to that routing
+family. Provider-wide gate settings still apply to every pool on that provider.
+
 ## What's new in schema 1.9
 
 Schema 1.9 is additive in shape; one account-level value changes meaning because it
@@ -720,7 +767,7 @@ Default `aiuse --json` stdout:
 
 ```json
 {
-  "schema_version": "1.9",
+  "schema_version": "1.10",
   "aiuse_version": "5.1.3",   // 1.7: the build that COLLECTED this data (null/absent = unknown)
   "contract_url": "https://github.com/frdminc/aiuse/blob/main/docs/json-contract.md",
   "contract_command": "aiuse schema",
@@ -788,7 +835,7 @@ operator script reads it). Enriched fields (`state`, `usable_now`,
 
 ```json
 {
-  "schema_version": "1.9",
+  "schema_version": "1.10",
   "aiuse_version": "5.1.3",
   "contract_url": "https://github.com/frdminc/aiuse/blob/main/docs/json-contract.md",
   "contract_command": "aiuse schema",
@@ -892,7 +939,7 @@ sorted by headroom (most left first), each with `models_hint` and the local
 
 ```json
 {
-  "schema_version": "1.9",
+  "schema_version": "1.10",
   "aiuse_version": "5.1.3",   // the build that COLLECTED the readings (a cache keeps its collector's); null for an old cache
   "generated_at": "2026-10-03T23:05:00+00:00",
   "source": "cache",

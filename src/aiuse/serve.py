@@ -22,7 +22,7 @@ from aiuse.analysis.local_runtimes import maybe_local_runtime_alerts
 from aiuse.analysis.suggest import pick_suggestion, suggestion_to_dict
 from aiuse.analysis.use_or_lose import analyze_use_or_lose
 from aiuse.collectors.runner import run_collectors
-from aiuse.config import load_config, snapshot_matches_policy
+from aiuse.config import load_config, routing_policy_errors, snapshot_matches_policy
 from aiuse.credits_override import overrides_signature
 from aiuse.models import (
     AccountUsage,
@@ -261,6 +261,9 @@ class _ServeState:
     def get_payload(self, *, refresh: bool) -> dict[str, Any]:
         with self._lock:
             self._reload_config()
+            errors = routing_policy_errors(self.config)
+            if errors:
+                raise ValueError("\n".join(errors))
             if not refresh:
                 cached = self._from_disk_if_fresh()
                 if cached is not None:
@@ -272,7 +275,12 @@ class _ServeState:
                     # a set-credits or credit refresh since the cache was built must show now
                     and self._cache_overrides_sig == _cache_stamp()
                 ):
-                    return self._cache
+                    from aiuse.analysis.selfdescribe import refresh_routing_policy
+
+                    stored = self._cache["snapshot"]
+                    snapshot = {**stored, "accounts": [dict(row) for row in stored.get("accounts") or []]}
+                    refresh_routing_policy(snapshot, self.config)
+                    return {**self._cache, "snapshot": snapshot}
             sig = _cache_stamp()
             live = self._collect_live()
             self._cache = live
