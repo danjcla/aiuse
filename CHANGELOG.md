@@ -12,6 +12,33 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+## [5.11.0] - 2026-12-17
+
+### Added
+
+- JSON schema 1.10 adds measured monthly budgets backed by an account-bound
+  caller counter. Operators can also gate a single pool family. See the
+  [budget contract](docs/json-contract.md#whats-new-in-schema-110) and
+  [#84](https://github.com/frdminc/aiuse/pull/84).
+- Added Gitleaks scanning to GitHub Actions
+  ([#66](https://github.com/frdminc/aiuse/pull/66)).
+
+### Fixed
+
+- Homebrew release upgrades establish trust for `frdminc/aiuse/aiuse`.
+  Install instructions use the fully qualified formula and explain how
+  to restore trust for an existing installation
+  ([#86](https://github.com/frdminc/aiuse/pull/86)).
+- SIPB collection requires verified TLS for the public probe and authenticated
+  model requests. Legacy bypass settings produce a migration note
+  ([#83](https://github.com/frdminc/aiuse/pull/83)).
+- Pi/OpenAI cost estimates carry their provenance and stay separate from
+  verified prepaid cash ([#64](https://github.com/frdminc/aiuse/pull/64)).
+- CodexBar collection reuses cached Claude Platform grant details when present
+  ([#81](https://github.com/frdminc/aiuse/pull/81)).
+- Quota reports warn on ignored top-level configuration keys
+  ([#82](https://github.com/frdminc/aiuse/pull/82)).
+
 ## [5.10.0] - 2026-12-09
 
 ### Added
