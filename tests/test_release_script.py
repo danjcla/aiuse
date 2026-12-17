@@ -183,6 +183,7 @@ def test_upgrade_and_test_homebrew_uses_published_formula(monkeypatch, release, 
     release._upgrade_and_test_homebrew("2.1.18", dry_run=False)
 
     assert [argv for argv, _kwargs in calls] == [
+        ["brew", "trust", "--formula", "frdminc/aiuse/aiuse"],
         ["brew", "update", "--force"],
         ["brew", "--repository", "frdminc/aiuse"],
         ["git", "fetch", "origin", "main"],

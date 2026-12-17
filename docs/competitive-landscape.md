@@ -444,7 +444,7 @@ multi-language reuse:
 
 | Piece                     | How                                                                                           |
 | ------------------------- | --------------------------------------------------------------------------------------------- |
-| **aiuse** itself          | `pipx install aiuse` / `brew install aiuse`                                                   |
+| **aiuse** itself          | `pipx install aiuse` / `brew install frdminc/aiuse/aiuse`                                     |
 | **All five data sources** | `./packaging/install-deps.sh` or `just install-deps`                                          |
 | **Site wrapper**          | `just -f ~/ops/site-djbclark/justfile install-aiuse-deps` → execs the same script             |
 | **Check only**            | `./packaging/install-deps.sh --check` or `just install-deps-check` / site `aiuse-deps-status` |

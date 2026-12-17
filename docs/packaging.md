@@ -29,7 +29,7 @@ aggregator CLI). Install all seven with:
 | **pipx** from PyPI                   | Live: `pipx install aiuse` → https://pypi.org/project/aiuse/                      |
 | **pipx** from GitHub                 | `pipx install 'git+https://github.com/frdminc/aiuse.git'`                         |
 | **PyPI Trusted Publishing (OIDC)**   | **Live and verified** — see below                                                 |
-| **Homebrew** personal tap            | Live: `brew tap frdminc/aiuse && brew trust frdminc/aiuse && brew install aiuse`  |
+| **Homebrew** personal tap            | Live: `brew install frdminc/aiuse/aiuse`                                          |
 | homebrew-core                        | Not submitted                                                                     |
 | **Nix flake**                        | Live: `nix run github:frdminc/aiuse` / `nix profile install github:frdminc/aiuse` |
 | **Debian/Ubuntu `.deb`**             | Live: `aiuse_<version>_all.deb` on each GitHub release (`publish.yml` `deb` job)  |
@@ -48,12 +48,20 @@ by GitHub Actions via Trusted Publishing. Current published release: **`5.10.0`*
 pipx install aiuse
 
 # Homebrew
-brew tap frdminc/aiuse
-brew trust frdminc/aiuse
-brew install aiuse
+brew install frdminc/aiuse/aiuse
 ```
 
-Upgrade: `pipx upgrade aiuse` or `brew upgrade aiuse`.
+For pipx upgrades, run `pipx upgrade aiuse`. On Homebrew 6, a fresh install
+using the full formula name grants trust for that formula. For existing
+installs that Homebrew reports as untrusted, grant formula-level trust before
+upgrading:
+
+```bash
+brew trust --formula frdminc/aiuse/aiuse
+brew upgrade frdminc/aiuse/aiuse
+```
+
+[Homebrew tap trust documentation](https://docs.brew.sh/Tap-Trust)
 
 The caam collector (`aiuse.collectors.caam`) is part of the package, not a
 separate extra. It shipped in **3.3.8** (PyPI and the Homebrew formula).
@@ -110,7 +118,7 @@ just release-dry 2.1.16
 6. Wait for PyPI / `publish.yml`
 7. Refresh in-repo Homebrew formula sha256, commit, push
 8. Sync `~/src/homebrew-aiuse` tap when that clone exists
-9. Force-refresh Homebrew and its just-pushed tap, verify the tap formula is
+9. Trust the aiuse formula, force-refresh Homebrew and its just-pushed tap, and verify the tap formula is
    the requested version, upgrade this Mac, confirm its version, and run
    `brew test frdminc/aiuse/aiuse`
 10. Confirm both `aiuse --version` and `ai --version` on PATH report the
@@ -186,9 +194,7 @@ Canonical formula in this repo:
 Tap: https://github.com/frdminc/homebrew-aiuse → `brew tap frdminc/aiuse`.
 
 ```bash
-brew tap frdminc/aiuse
-brew trust frdminc/aiuse   # required for third-party taps
-brew install aiuse
+brew install frdminc/aiuse/aiuse
 ```
 
 After each tagged release, update `url` / `sha256` in the in-repo formula and
