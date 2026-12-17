@@ -35,6 +35,7 @@ INIT_PY = REPO_ROOT / "src" / "aiuse" / "__init__.py"
 UV_LOCK = REPO_ROOT / "uv.lock"
 PACKAGING_DOC = REPO_ROOT / "docs" / "packaging.md"
 HOMEBREW_FORMULA = REPO_ROOT / "packaging" / "homebrew" / "aiuse.rb"
+HOMEBREW_FORMULA_NAME = "frdminc/aiuse/aiuse"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 DEFAULT_TAP = Path.home() / "src" / "homebrew-aiuse"
 
@@ -299,7 +300,8 @@ def _default_notes(version: str) -> str:
         "```bash\n"
         "pipx upgrade aiuse\n"
         "# or\n"
-        "brew upgrade aiuse   # after tap formula update\n"
+        f"brew trust --formula {HOMEBREW_FORMULA_NAME}\n"
+        f"brew upgrade {HOMEBREW_FORMULA_NAME}\n"
         "```\n\n"
         "External data sources still separate: `./packaging/install-deps.sh`\n"
     )
@@ -498,7 +500,8 @@ def _sync_tap(version: str, *, tap_path: Path, dry_run: bool) -> None:
 
 def _upgrade_and_test_homebrew(version: str, *, dry_run: bool) -> None:
     """Refresh the published tap, upgrade this Mac, and test the new formula."""
-    formula = "frdminc/aiuse/aiuse"
+    formula = HOMEBREW_FORMULA_NAME
+    _run(["brew", "trust", "--formula", formula], dry_run=dry_run)
     # ``brew update`` can decide a tap is current without fetching its remote
     # (notably when Homebrew auto-updates are disabled).  Refresh the specific
     # just-pushed tap as well, so an upgrade cannot silently use its old formula.
