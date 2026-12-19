@@ -12,6 +12,31 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+## [5.11.2] - 2026-12-19
+
+### Added
+
+- `aiuse --available` routes on the sampler's burst readings: newer burst-tier
+  partial samples are applied to the cached snapshot in memory, as an open
+  watch board does, and the new top-level `burst_overlay` lists the providers
+  they cover. Windows of 5 hours or less carry `projected_remaining_percent` and
+  `projected_exhausted_at` at read time; routing entries add
+  `projected_headroom_percent`, `projected_headroom_above_floor_percent` and
+  `projected_exhausted_at`. A projection under 5% makes the pool unavailable
+  with the new reason `projected_empty`. Additive under schema 1.10
+  ([#94](https://github.com/frdminc/aiuse/pull/94)).
+
+### Fixed
+
+- Burst samples no longer drop a hot provider served by a collector other than
+  CodexBar. CodexBar's narrowed provider list had become the run-wide filter,
+  so with omp and opencode-go hot together the OpenCode Go collector never ran
+  and the sample stored neither rows nor an error. The sample status line names
+  a hot provider that returned no rows (`empty: …`)
+  ([#93](https://github.com/frdminc/aiuse/pull/93)).
+- An open `aiuse watch` board updates from burst samples taken between full
+  samples ([#92](https://github.com/frdminc/aiuse/pull/92)).
+
 ## [5.11.1] - 2026-12-18
 
 ### Fixed
@@ -1002,6 +1027,7 @@ monthly_spend_limit = 100`). Anchors the spend meter in the `MONTH` column
 - Stale-window hygiene: reset-passed cached windows are dropped, old cswap
   hydration expires, and `watch` survives a `brew upgrade`.
 
+[5.11.2]: https://github.com/frdminc/aiuse/compare/v5.11.1...v5.11.2
 [5.1.3]: https://github.com/djbclark/aiuse/compare/v5.1.2...v5.1.3
 [5.9.1]: https://github.com/djbclark/aiuse/compare/v5.9.0...v5.9.1
 [5.9.0]: https://github.com/djbclark/aiuse/compare/v5.8.0...v5.9.0
