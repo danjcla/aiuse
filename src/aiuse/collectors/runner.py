@@ -24,6 +24,8 @@ from aiuse.config import (
     timeout_for,
 )
 from aiuse.models import (
+    COPILOT_COMPLETIONS_WINDOW_ID,
+    COPILOT_FREE_CHAT_WINDOW_ID,
     PROVIDER_ID_ALIASES,
     AccountUsage,
     CrossCheck,
@@ -45,6 +47,7 @@ from .caut import collect_caut
 from .clinepass import collect_clinepass
 from .codexbar import DEFAULT_TIMEOUT_BACKOFF_SECONDS as DEFAULT_CODEXBAR_TIMEOUT_BACKOFF
 from .codexbar import collect_codexbar
+from .copilot import collect_copilot
 from .cswap import collect_cswap
 from .deepseek import collect_deepseek
 from .google_developer import collect_google_developer
@@ -127,7 +130,7 @@ PROVIDER_SOURCE_PRIORITY: dict[str, tuple[str, ...]] = {
     ),
     "cursor": ("codexbar", "caut", "openusage_ai", "openusage_sh", "tokscale", "hermes", "caam", "acp"),
     # tokscale keeps distinct Copilot premium vs chat/completions semantics.
-    "copilot": ("tokscale", "codexbar", "caut", "openusage_ai", "openusage_sh", "paseo", "hermes", "acp"),
+    "copilot": ("tokscale", "codexbar", "caut", "openusage_ai", "openusage_sh", "copilot", "paseo", "hermes", "acp"),
     # Native qwencloud CLI is the authority; CodexBar qwen-cloud (cookies) cross-checks.
     "qwencloud": ("qwencloud", "codexbar", "acp"),
     # Native bl CLI is the authority; CodexBar alibaba-*-plan (cookies) cross-checks.
@@ -160,6 +163,7 @@ SOURCE_LABELS: dict[str, str] = {
     "tokscale": "tokscale",
     "paseo": "Paseo (daemon)",
     "clinepass": "ClinePass (native)",
+    "copilot": "GitHub Copilot (native via gh)",
     "hermes": "Hermes (local)",
     "muse": "Muse (native)",
     "qwencloud": "QwenCloud (native)",
@@ -429,6 +433,8 @@ def _run_collectors(
         )
     if _enabled(collectors_cfg, "paseo"):
         jobs.append(("paseo", partial(collect_paseo, timeout=timeout_for(config, "paseo"))))
+    if _enabled(collectors_cfg, "copilot"):
+        jobs.append(("copilot", partial(collect_copilot, timeout=timeout_for(config, "copilot"))))
     if _enabled(collectors_cfg, "clinepass"):
         clinepass_cfg = collectors_cfg.get("clinepass") if isinstance(collectors_cfg.get("clinepass"), dict) else {}
         jobs.append(
@@ -1020,6 +1026,13 @@ def _pick_primary_source(
     fresh_threshold_seconds: float = FRESH_THRESHOLD_SECONDS_DEFAULT,
 ) -> str | None:
     """Return the source id to surface for this provider, or None."""
+    if provider == "copilot" and "copilot" in priority:
+        native = by_source.get("copilot", [])
+        age = _source_age(native, utcnow())
+        if age is not None and age <= fresh_threshold_seconds:
+            # The direct Free reading has the credits and completions, which
+            # the other sources may omit or label as a premium allowance.
+            return "copilot"
     if provider == "claude" and cswap_authoritative and "cswap" in by_source:
         cswap_rows = by_source["cswap"]
         cswap_live = [a for a in cswap_rows if _has_live_data(a)]
@@ -1706,6 +1719,10 @@ def _matching_window(
     )
     if exact_label is not None:
         return exact_label
+    free_copilot_windows = (COPILOT_FREE_CHAT_WINDOW_ID, COPILOT_COMPLETIONS_WINDOW_ID)
+    if target.window_id in free_copilot_windows:
+        return next((candidate for candidate in unmatched if candidate.window_id == target.window_id), None)
+    unmatched = [candidate for candidate in unmatched if candidate.window_id not in free_copilot_windows]
 
     # Fuzzy: same duration bucket, and the same independent pool. Duration
     # alone pairs Antigravity's Gemini weekly with its Claude/GPT weekly
@@ -1789,6 +1806,7 @@ ALL_DATA_SOURCES: tuple[str, ...] = (
     "tokscale",
     "paseo",
     "clinepass",
+    "copilot",
     "hermes",
     "acp",
 )
@@ -1805,6 +1823,7 @@ def collector_tools_present() -> dict[str, bool]:
         "openusage_sh": which("openusage-sh") is not None,
         "tokscale": which("tokscale") is not None,
         "paseo": which("paseo") is not None,
+        "copilot": which("gh") is not None,
         "hermes": True,
         "acp": default_acp_log_dir().is_dir(),
     }

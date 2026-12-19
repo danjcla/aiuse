@@ -31,7 +31,7 @@ ACP_SOURCE = "acp"
 QUOTA_COVERAGE: dict[str, tuple[str, ...]] = {
     "claude": ("cswap", "codexbar", "caut", "openusage_ai", "openusage_sh", "tokscale", "hermes", "caam", "paseo"),
     "codex": ("codexbar", "caut", "openusage_ai", "openusage_sh", "tokscale", "hermes", "caam", "paseo"),
-    "copilot": ("tokscale", "codexbar", "openusage_ai", "openusage_sh", "paseo"),
+    "copilot": ("copilot", "tokscale", "codexbar", "openusage_ai", "openusage_sh", "paseo"),
     "cursor": ("codexbar", "openusage_ai", "openusage_sh", "tokscale", "caam"),
     "grok": ("codexbar", "openusage_ai", "openusage_sh", "tokscale", "grok_billing", "hermes", "caam", "paseo"),
     "antigravity": ("codexbar", "openusage_ai", "openusage_sh", "tokscale", "hermes", "paseo"),
@@ -64,6 +64,7 @@ _TOOL: dict[str, str] = {
     "tokscale": "tokscale",
     "paseo": "paseo",
     "clinepass": "cline",
+    "copilot": "gh",
     "muse": "muse",
     "qwencloud": "qwencloud",
     "bailian": "bl",

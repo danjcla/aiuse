@@ -223,7 +223,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "copilot": {
             "name": "GitHub Copilot",
-            "notes": "Premium-request quota only (Pro $10, Pro+ $39; completions/chat omitted).",
+            "notes": "Free chat and completions, or paid-plan premium requests and rate windows.",
             "monthly_price": 10,
         },
         "grok": {
@@ -405,6 +405,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Paseo agent daemon usage reports (`paseo usage ls`; five-minute
         # daemon cache, no vendor API traffic). See docs/paseo.md.
         "paseo": {"enabled": True},
+        "copilot": {"enabled": True},
         "hermes": {"enabled": True},
         "muse": {"enabled": True},
         "qwencloud": {"enabled": True},
@@ -556,6 +557,7 @@ KNOWN_COLLECTOR_KEYS = frozenset(
         "grok_billing",
         "acp",
         "paseo",
+        "copilot",
     }
 )
 KNOWN_COLLECTOR_ENTRY_KEYS = frozenset(
@@ -607,6 +609,7 @@ SINGLE_PROVIDER_COLLECTORS: dict[str, str] = {
     "opencode_go": "opencode-go",
     "opencode_zen": "opencode-zen",
     "clinepass": "clinepass",
+    "copilot": "copilot",
     "openrouter": "openrouter",
     "deepseek": "deepseek",
     "rfab": "rfab",
@@ -1015,6 +1018,7 @@ def plan_monthly_price(
     account: str | None = None,
     *,
     now: Any = None,
+    reported_plan: str | None = None,
 ) -> float | None:
     """Configured monthly plan price for a provider, optionally per account.
 
@@ -1025,8 +1029,11 @@ def plan_monthly_price(
     bounds and ``[[...phases]]`` arrays for scheduled tier transitions (e.g. a
     $40 OpenCode Go phase dropping to $10 when it expires).  Returns None when
     nothing positive is configured/active.  Dict-valued plan keys other than the
-    reserved ``value_multiplier`` are per-account sub-tables.
+    reserved ``value_multiplier`` are per-account sub-tables. The confirmed
+    Copilot Free tier costs zero even if a paid-tier default is configured.
     """
+    if provider_config_key(provider) == "copilot" and reported_plan == "Free":
+        return 0.0
     if not isinstance(plans, dict):
         return None
     meta = _plan_meta_lookup(plans, provider)

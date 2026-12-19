@@ -54,6 +54,7 @@ from aiuse.analysis.use_or_lose import (
 )
 from aiuse.collectors.opencode_keys import _KEY_LABELS as _OPENCODE_KEY_LABELS
 from aiuse.models import (
+    COPILOT_COMPLETIONS_WINDOW_ID,
     OPERATOR_APPROVAL_NOTICE,
     AccountUsage,
     BillingKind,
@@ -910,9 +911,12 @@ def _account_queue_priority(
             representative.remaining() or 0.0,
             representative.window_minutes,
             representative.label,
+            reported_plan=account.plan,
         )
     else:
-        at_risk = pricing.window_at_risk_usd(account.provider, account.account, representative, now)
+        at_risk = pricing.window_at_risk_usd(
+            account.provider, account.account, representative, now, reported_plan=account.plan
+        )
     return (at_risk, _window_use_urgency(representative), 0.0, 0.0)
 
 
@@ -950,7 +954,9 @@ def _pool_queue_priority(
     pricing = pricing or _Pricing.from_config(None)
     candidates = [
         (
-            pricing.window_at_risk_usd(account.provider, account.account, representative, now),
+            pricing.window_at_risk_usd(
+                account.provider, account.account, representative, now, reported_plan=account.plan
+            ),
             _window_use_urgency(representative),
             0.0,
             0.0,
@@ -1084,6 +1090,8 @@ def _window_value_usd(
     account: str | None,
     plans: dict[str, Any],
     analysis: dict[str, Any],
+    *,
+    reported_plan: str | None = None,
 ) -> float | None:
     """Dollar value of the unused part of a window, or None when unpriceable.
 
@@ -1096,7 +1104,7 @@ def _window_value_usd(
     """
     if not window.window_minutes:
         return None
-    plan_meta = _plan_meta(provider, plans, account)
+    plan_meta = _plan_meta(provider, plans, account, reported_plan=reported_plan)
     monthly_price = plan_meta.get("monthly_price")
     if monthly_price is None:
         return None
@@ -1760,9 +1768,11 @@ def _build_matrix_rows(
             deferred.append(account)
             continue
 
-        for pool in (
-            partition_independent_pools(account.windows, provider=account.provider) if account.windows else [[]]
-        ):
+        clocks_only = [window for window in account.windows if window.window_id != COPILOT_COMPLETIONS_WINDOW_ID]
+        completions = next(
+            (window for window in account.windows if window.window_id == COPILOT_COMPLETIONS_WINDOW_ID), None
+        )
+        for pool in partition_independent_pools(clocks_only, provider=account.provider) if clocks_only else [[]]:
             pool_id = _pool_id_for_windows(pool, provider=account.provider) if pool else ""
             if pool_id == "cursor_on_demand":
                 continue
@@ -1829,7 +1839,15 @@ def _build_matrix_rows(
                             cell.rolling = window.rolling
                 remaining = window.remaining()
                 if remaining is not None:
-                    priced = _window_value_usd(window, remaining, account.provider, account.account, plans, analysis)
+                    priced = _window_value_usd(
+                        window,
+                        remaining,
+                        account.provider,
+                        account.account,
+                        plans,
+                        analysis,
+                        reported_plan=account.plan,
+                    )
                     # Max, not sum: a 5h window is carved out of the weekly
                     # budget above it, so adding them double-counts the money.
                     if priced is not None and (value is None or priced > value):
@@ -1852,6 +1870,15 @@ def _build_matrix_rows(
 
             note = None
             tail_note = None
+            if completions is not None and (remaining := completions.remaining()) is not None:
+                count = f"{remaining:g}%"
+                if completions.refill_capacity is not None:
+                    capacity = completions.refill_capacity
+                    count = f"{round(capacity * remaining / 100)}/{capacity:g}"
+                tail_note = f"{count} completions left"
+                if not clocks:
+                    note, tail_note = tail_note, None
+                    band = _BAND_NA
             if not clocks:
                 if pool_id == "codex_openai_api":
                     note = _prepaid_expiry_note(pool, account, now)

@@ -253,6 +253,8 @@ class _Pricing:
         remaining: float,
         window_minutes: int | None,
         label: str | None = None,
+        *,
+        reported_plan: str | None = None,
     ) -> float:
         """Dollars at risk in the unspent part of one window.
 
@@ -266,7 +268,7 @@ class _Pricing:
         minutes = effective_window_minutes(label, window_minutes)
         if not minutes:
             return 0.0
-        price = plan_monthly_price(self.plans, provider, account)
+        price = plan_monthly_price(self.plans, provider, account, reported_plan=reported_plan)
         if price is None:
             price = self.fallback_price
         return _compute_value_at_risk(
@@ -286,6 +288,8 @@ class _Pricing:
         label: str | None,
         waste_fraction: float | None,
         days_until_reset: float | None = 1.0,
+        *,
+        reported_plan: str | None = None,
     ) -> float:
         """Projected unused dollars per day for a ``mid`` or ``use`` row.
 
@@ -301,9 +305,9 @@ class _Pricing:
         dollars it holds now (capacity), the most it could lose.
         """
         if waste_fraction is None:
-            value = self.capacity_usd(provider, account, remaining, window_minutes, label)
+            value = self.capacity_usd(provider, account, remaining, window_minutes, label, reported_plan=reported_plan)
         else:
-            cycle = self.capacity_usd(provider, account, 100.0, window_minutes, label)
+            cycle = self.capacity_usd(provider, account, 100.0, window_minutes, label, reported_plan=reported_plan)
             value = max(0.0, min(1.0, float(waste_fraction))) * cycle
         # Rank the amount that needs rescuing per day. A one-day floor keeps
         # minute-scale reset jitter from overwhelming valuable monthly pools.
@@ -317,6 +321,8 @@ class _Pricing:
         account: str | None,
         window: QuotaWindow,
         now: datetime | None = None,
+        *,
+        reported_plan: str | None = None,
     ) -> float:
         """:meth:`at_risk_usd` for a live window with no alert, paced as the analyzer would.
 
@@ -334,7 +340,14 @@ class _Pricing:
         pace = compute_pace(window, now=now or utcnow())
         waste = _gated_waste_fraction(pace, self.min_elapsed_fraction)
         return self.at_risk_usd(
-            provider, account, remaining, window.window_minutes, window.label, waste, window.days_until_reset(now)
+            provider,
+            account,
+            remaining,
+            window.window_minutes,
+            window.label,
+            waste,
+            window.days_until_reset(now),
+            reported_plan=reported_plan,
         )
 
 
@@ -366,7 +379,9 @@ def _alert_queue_priority(
     if band == _BAND_CONSERVE:
         # Least capacity first, most capacity last; equal capacity falls back to
         # recovery speed: most dangerous lockout first, closest-to-safe last.
-        capacity = pricing.capacity_usd(alert.provider, alert.account, rem, alert.window_minutes, alert.window_label)
+        capacity = pricing.capacity_usd(
+            alert.provider, alert.account, rem, alert.window_minutes, alert.window_label, reported_plan=alert.plan
+        )
         return (capacity, _conserve_use_readiness(alert), -float(alert.score))
 
     # Burn alerts, including low-urgency ``mid`` ones, lead with the dollars their
@@ -374,7 +389,14 @@ def _alert_queue_priority(
     # remaining capacity, then sooner reset.
     waste = alert.pace.projected_waste_fraction if alert.pace is not None else None
     at_risk = pricing.at_risk_usd(
-        alert.provider, alert.account, rem, alert.window_minutes, alert.window_label, waste, days
+        alert.provider,
+        alert.account,
+        rem,
+        alert.window_minutes,
+        alert.window_label,
+        waste,
+        days,
+        reported_plan=alert.plan,
     )
     return (at_risk, float(alert.score), rem, -(days if days is not None else 99.0))
 

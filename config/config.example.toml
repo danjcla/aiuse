@@ -146,6 +146,10 @@ enabled = false
 # Surfaces token/coding-plan 5h + weekly quota windows via `bl usage`.
 # enabled = true
 
+[collectors.copilot]
+# GitHub Copilot Free chat and completions through the authenticated GitHub CLI.
+# enabled = true
+
 [collectors.paseo]
 # Paseo agent daemon usage reports (`paseo usage ls --json`, five-minute
 # daemon cache — one local call, no vendor API traffic). Second source for
@@ -309,7 +313,7 @@ enabled = false
 # conserve_min_lead_hours = 4.0
 
 [plans.copilot]
-# Override plan metadata when it differs from the built-in Individual plan.
+# Paid plan price (Copilot Free is reported at $0).
 # monthly_price = 10
 
 # monthly_price prices the dollars at risk in a window: the price spread over the
