@@ -26,11 +26,19 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Collection, Mapping
 
 from aiuse import ledger
 from aiuse.analysis import history
-from aiuse.config import DEFAULT_CONFIG, KNOWN_COLLECTOR_KEYS, SAMPLE_SCOPE_KEY, timeout_for
+from aiuse.config import (
+    DEFAULT_CONFIG,
+    KNOWN_COLLECTOR_KEYS,
+    SAMPLE_SCOPE_KEY,
+    canonical_disabled_services,
+    collection_policy_fingerprint,
+    requested_providers,
+    timeout_for,
+)
 from aiuse.models import PROVIDER_ID_ALIASES, Snapshot, canonical_provider, effective_window_minutes, utcnow
 
 TIERS = ("idle", "active", "burst")
@@ -170,7 +178,14 @@ def provider_due(
     return True, 0.0
 
 
-def decide(state: dict[str, Any], settings: Mapping[str, Any], now: datetime, *, force: bool = False) -> Decision:
+def decide(
+    state: dict[str, Any],
+    settings: Mapping[str, Any],
+    now: datetime,
+    *,
+    force: bool = False,
+    config: Mapping[str, Any] | None = None,
+) -> Decision:
     tier = state.get("tier") if state.get("tier") in TIERS else "idle"
     last_sample = _parse(state.get("last_sample_at"))
     last_full = _parse(state.get("last_full_at"))
@@ -180,7 +195,22 @@ def decide(state: dict[str, Any], settings: Mapping[str, Any], now: datetime, *,
     waited = (now - last_sample).total_seconds()
     if waited < interval - _SLACK_SECONDS:
         return Decision("skip", f"{tier} tier", wait_seconds=interval - waited)
-    hot = [h for h in state.get("hot") or [] if isinstance(h, dict) and h.get("provider")]
+
+    disabled = history.disabled_providers_for_config(config)
+    requested = requested_providers(dict(config)) if isinstance(config, Mapping) else None
+
+    def is_disabled(provider: str) -> bool:
+        canon = canonical_provider(provider)
+        return canon in disabled or (requested is not None and canon not in requested)
+
+    hot = [
+        h
+        for h in state.get("hot") or []
+        if isinstance(h, dict)
+        and h.get("provider")
+        and not is_disabled(str(h["provider"]))
+        and history.source_collector_enabled(config, h.get("source"))
+    ]
     full_due = (now - last_full).total_seconds() >= float(settings["active_interval"]) - _SLACK_SECONDS
     if tier == "burst" and hot and not full_due:
         due_hot: list[dict[str, str]] = []
@@ -198,6 +228,16 @@ def decide(state: dict[str, Any], settings: Mapping[str, Any], now: datetime, *,
                 wait_seconds=min(waits) if waits else interval,
             )
         return Decision("partial", "burst tier", hot=due_hot)
+
+    last_sources_by_prov: dict[str, set[str]] = {}
+    raw_last_values = state.get("last_values")
+    if isinstance(raw_last_values, Mapping):
+        for entry in raw_last_values.values():
+            if isinstance(entry, Mapping) and entry.get("provider") and entry.get("source"):
+                last_sources_by_prov.setdefault(canonical_provider(str(entry["provider"])), set()).add(
+                    str(entry["source"])
+                )
+
     skip_providers: list[str] = []
     tracked: set[str] = set()
     raw_pstate = state.get("provider_state")
@@ -207,6 +247,11 @@ def decide(state: dict[str, Any], settings: Mapping[str, Any], now: datetime, *,
     if isinstance(raw_intervals, Mapping):
         tracked.update(canonical_provider(str(k)) for k in raw_intervals)
     for prov in sorted(tracked):
+        if is_disabled(prov):
+            continue
+        prev_sources = last_sources_by_prov.get(prov)
+        if prev_sources and not any(history.source_collector_enabled(config, src) for src in prev_sources):
+            continue
         due, _wait = provider_due(prov, interval, state, settings, now)
         if not due:
             skip_providers.append(prov)
@@ -271,6 +316,7 @@ def advance_state(
     partial: bool,
     sampled_providers: list[str] | None = None,
     skip_providers: list[str] | None = None,
+    disabled_providers: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Fold one sample into the tier state. Returns the new state.
 
@@ -358,17 +404,21 @@ def advance_state(
         if any(w.used_percent is not None for w in account.windows)
     }
     skipped = {canonical_provider(p) for p in (skip_providers or [])}
+    disabled = {canonical_provider(p) for p in snapshot.disabled_services}
+    if disabled_providers:
+        disabled.update(canonical_provider(p) for p in disabled_providers)
+    excluded = skipped | disabled
     if sampled_providers is not None:
-        sampled = {canonical_provider(p) for p in sampled_providers} - skipped
+        sampled = {canonical_provider(p) for p in sampled_providers} - excluded
     elif partial:
         hot_provs = {
             canonical_provider(h["provider"])
             for h in (state.get("hot") or [])
             if isinstance(h, dict) and h.get("provider")
         }
-        sampled = (hot_provs | providers_with_data) - skipped
+        sampled = (hot_provs | providers_with_data) - excluded
     else:
-        sampled = (set(provider_state.keys()) | providers_with_data) - skipped
+        sampled = (set(provider_state.keys()) | providers_with_data) - excluded
     for prov in sampled:
         entry = dict(provider_state.get(prov) or {})
         entry["last_sample_at"] = now_iso
@@ -403,11 +453,13 @@ def config_excluding_providers(config: dict[str, Any], providers: list[str]) -> 
     cfg = copy.deepcopy(config)
     if not providers:
         return cfg
+    already_disabled = set(canonical_disabled_services(cfg))
     disabled = cfg.get("disabled_services")
     disabled_map = dict(disabled) if isinstance(disabled, dict) else {}
     for provider in providers:
         canon = canonical_provider(provider)
-        disabled_map.setdefault(canon, CADENCE_SKIP_REASON)
+        if canon not in already_disabled:
+            disabled_map.setdefault(canon, CADENCE_SKIP_REASON)
     cfg["disabled_services"] = disabled_map
     return cfg
 
@@ -517,7 +569,7 @@ def run_sample(
     collect = collect or run_collectors
     settings = sampling_settings(config)
     state = load_state()
-    decision = decide(state, settings, now or utcnow(), force=force)
+    decision = decide(state, settings, now or utcnow(), force=force, config=config)
     if decision.action == "skip":
         # Said only to a person: a scheduler firing every few minutes would
         # otherwise fill its log with hundreds of skip lines a day.
@@ -537,6 +589,7 @@ def run_sample(
     if not snapshot.accounts and snapshot.collector_errors and not partial:
         print(f"sample failed: {'; '.join(snapshot.collector_errors)[:300]}", file=sys.stderr)
         return 1
+    config_disabled = history.disabled_providers_for_config(config)
     carried: list[str] = []
     if not partial and decision.skip_providers:
         # A cadence skip is not an operator decision: drop it from the stored
@@ -550,7 +603,9 @@ def run_sample(
             for prov, reason in snapshot.disabled_services.items()
             if not (canonical_provider(prov) in skipped and reason == CADENCE_SKIP_REASON)
         }
-        carried = sorted(skipped - {canonical_provider(a.provider) for a in snapshot.accounts})
+        snapshot.config_fingerprint = collection_policy_fingerprint(config)
+        operator_disabled = config_disabled | {canonical_provider(p) for p in snapshot.disabled_services}
+        carried = sorted(skipped - {canonical_provider(a.provider) for a in snapshot.accounts} - operator_disabled)
 
     analysis_cfg = config.get("analysis") if isinstance(config.get("analysis"), dict) else {}
     retention = int((analysis_cfg or {}).get("snapshot_retention_days") or 90)
@@ -561,6 +616,7 @@ def run_sample(
         alerts,
         retention_days=retention,
         partial_providers=hot_providers if partial else None,
+        config=config,
         carry_providers=carried or None,
         carry_max_age_seconds=2 * float(settings.get("max_empty_probe_interval", 7200.0)),
     )
@@ -575,6 +631,7 @@ def run_sample(
         partial=partial,
         sampled_providers=sampled_providers,
         skip_providers=decision.skip_providers if not partial else None,
+        disabled_providers=config_disabled if not partial else None,
     )
     save_state(new_state)
     if not quiet:

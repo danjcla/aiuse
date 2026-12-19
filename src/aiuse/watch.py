@@ -20,6 +20,7 @@ from aiuse import agent_notes, client_limits, quota_refusals, sampler  # noqa: F
 from aiuse.analysis import ceilings, frozen_quota, pace, pool_keys, selfdescribe  # noqa: F401
 from aiuse.analysis.history import (
     account_key,
+    load_latest_snapshot,
     load_recent_snapshots,
     partial_sample_dir,
     save_snapshot,
@@ -172,15 +173,18 @@ def _apply_operator_gates_to_snapshot(snapshot: Snapshot, config: dict[str, Any]
 
 def _frame_from_disk(max_age: float, config: dict[str, Any]) -> tuple[Snapshot, list[UseOrLoseAlert]] | None:
     """The newest full snapshot on disk, if it is younger than ``max_age`` seconds."""
-    rows = load_recent_snapshots(max_count=1)
-    if not rows or not _disk_row_age_ok(rows[0], max_age):
+    row = load_latest_snapshot()
+    if row is None:
+        rows = load_recent_snapshots(max_count=1)
+        row = rows[0] if rows else None
+    if row is None or not _disk_row_age_ok(row, max_age):
         return None
     # A snapshot collected under an older disable list or collector switch is
     # not reusable, however young it is. That is how a long-lived watch kept
     # writing agy out of latest.json after config.toml had enabled it.
-    if not snapshot_matches_policy(rows[0], config):
+    if not snapshot_matches_policy(row, config):
         return None
-    snapshot = _snapshot_from_accounts_dict(rows[0])
+    snapshot = _snapshot_from_accounts_dict(row)
     burst_applied = _overlay_burst_samples(snapshot)
     overrides_applied = apply_credit_overrides_to_snapshot(snapshot, config)
     gate_applied = apply_shared_rate_gate_to_snapshot(snapshot)
@@ -190,7 +194,7 @@ def _frame_from_disk(max_age: float, config: dict[str, Any]) -> tuple[Snapshot, 
         alerts = analyze_use_or_lose(snapshot, config)
         alerts.extend(maybe_local_runtime_alerts(snapshot, config=config))
         return snapshot, alerts
-    return snapshot, _alerts_from_dicts(rows[0].get("alerts") or [])
+    return snapshot, _alerts_from_dicts(row.get("alerts") or [])
 
 
 def all_providers_config(config: dict[str, Any]) -> dict[str, Any]:
