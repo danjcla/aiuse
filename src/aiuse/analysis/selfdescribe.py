@@ -73,6 +73,17 @@ TIGHT_BELOW = 15.0  # remaining < 15 -> tight
 # becomes the pool's available_at, exactly as for an exhausted window.
 NEAR_EMPTY_BELOW = 5.0  # remaining < 5 -> not usable_now
 
+# Read-time projection (aiuse-o7n). A stored reading is minutes old when a
+# consumer reads it, and a short window can burn through its headroom in that
+# gap: on 2026-12-19 opencode-go/dclark read 47% used 17 minutes into its
+# 5-hour window, was routed 11 minutes later as +33 above floor, and returned
+# GoUsageLimitError about 16 minutes after the reading. Windows up to this
+# length carry the window-average burn carried forward to read time.
+PROJECTION_MAX_WINDOW_MINUTES = 300
+PROJECTION_MIN_AGE_SECONDS = 120.0
+# Too early in a window, one request is most of the average: no projection.
+PROJECTION_MIN_ELAPSED_FRACTION = 0.05
+
 # age threshold for the read-time `fresh` flag (config: analysis.fresh_threshold_seconds)
 FRESH_THRESHOLD_SECONDS_DEFAULT = 1800.0  # 30 min
 OMP_OPENAI_SOURCE = "omp_models_yml"
@@ -143,13 +154,17 @@ SEMANTICS: dict[str, Any] = {
     "client_limits": "per-client rate limits the quota windows cannot show, read passively (e.g. agy CLI 429s from its own logs; Paseo agent 429s from the daemon's per-agent error files, short cooldown, never an exhaustion); state limited means that client is failing now while another client (agy ACP) may still work; usable_now stays quota-based",
     "unavailable": "--available only: one item per routing entry that is NOT usable_now and is neither operator-excluded (those are dropped here; `excluded` holds only usable pools, so an excluded pool that is also unusable is listed in neither array) nor a hidden ceiling (total) row; the pools missing from 'available' because they are empty or blocked, so a consumer can tell 'empty until Monday' from 'not reported'. Item {provider, account, pool_family, pool_id (when the entry has one), reason, binding_window (here: the depleted window that resets LAST, not the least-headroom window that binding_window means on available[] entries and accounts[]), available_at, headroom_percent, then state / refusal_kind / operator_action_required on a blocked pool (an operator action, not a re-collect, clears it), floor_percent, floor_basis, headroom_above_floor_percent, plus refreshable_at / refresh_blocked_by_gate / gate_remaining_seconds when the reading is stale and gated, and rate_gated_by when set}; soonest available_at first, nulls last. Additive, schema 1.8; [] when every pool is usable. Never route to an item before its available_at (null: read `recovery`: top_up = prepaid balance that never resets by itself, only adding funds restores it; unknown = re-collect with --live; operator = a blocked pool with operator_action_required, which only the operator clears)",
     "recovery": "on an unavailable item (schema 1.9): what a null available_at means. reset (available_at names the time) | top_up (every undated depleted window is a prepaid balance, pool_family openai_api or a prepaid_balance/payg_api account such as Venice: it never resets by itself, only adding funds restores it, and re-collecting changes nothing) | operator (a blocked pool only the operator clears) | unknown (no reset time and no prepaid basis: re-collect with --live)",
-    "unavailable_reason": "unavailable item reason, the first that holds: rate_gated (omp while the shared Claude window is exhausted, rate_gated_by names it; or an API key blocked until a known time) | exhausted (a window with <= 1% left, or marked exhausted or blocked, including a spent Cursor monthly ceiling) | near_empty (a window under 5% left, none exhausted: work cannot finish on it) | no_reading (no usable measurement: every window unknown, or the reading is frozen); the item's available_at is when the whole pool is usable again",
+    "unavailable_reason": "unavailable item reason, the first that holds: rate_gated (omp while the shared Claude window is exhausted, rate_gated_by names it; or an API key blocked until a known time) | exhausted (a window with <= 1% left, or marked exhausted or blocked, including a spent Cursor monthly ceiling) | near_empty (a window under 5% left, none exhausted: work cannot finish on it) | projected_empty (every depleted window is under 5% only by projected_remaining_percent: a 5-hour-or-shorter window's average burn, carried to read time, has used it up since the reading) | no_reading (no usable measurement: every window unknown, or the reading is frozen); the item's available_at is when the whole pool is usable again",
     "budget_usd": "configured monthly USD cap on a pool. consumed_usd and budget_remaining_usd are null until a current, complete, account-bound counter is available. Pools with a configured cap and unknown or spent budget are unavailable",
     "budget_basis": "caller_counter for measured spend, config when only the cap is known. The UTC month start and the coverage timestamp are budget_period_start and budget_observed_at",
     "floor_percent": "advisory headroom floor for a consumer, on every --available entry (available and unavailable), schema 1.8: clamp(reserve_usd / plan_monthly_price * 100, min_percent, max_percent) rounded to 1 decimal, plan_monthly_price from the account's [plans.<provider>] monthly_price; defaults reserve_usd 10.0, min 2.0, max 20.0 (a $199.99 plan gives 5.0, a $20 plan 20.0 via the cap); default_percent (10.0) when no positive numeric plan price is known (none, 0 or non-numeric) or the pool is prepaid (openai_api: the plan price does not price a dollar balance; override with [floors.pool_families.<family>]). headroom_percent, usable_now and the 5% near-empty rule are unchanged: a pool below its floor is still usable_now",
     "floor_basis": "where floor_percent came from: reserve_usd (the formula, with the default reserve_usd or a provider's own) | config (a [floors.providers.<provider>] or [floors.pool_families.<family>] percent fixed it) | default (no positive numeric plan price known, or a prepaid pool such as openai_api, so default_percent)",
     "floor_by_pool_family": "account level, only when one of its pool families has its own floor rule (a [floors.pool_families.<family>] override or a prepaid family such as openai_api): {pool_family: {floor_percent, floor_basis}}; the routing entries of those families take their floor from it, the account's floor_percent stays for its other pools",
     "headroom_above_floor_percent": "headroom_percent - floor_percent: how far the pool is above its advisory floor, negative below it; null when headroom_percent is null",
+    "projected_remaining_percent": "window of 5 hours or less: remaining_percent minus the window's average burn so far (used / elapsed) carried from the reading's collected_at to read time, floored at 0; absent when the reading is under 2 minutes old, the window is under 5% elapsed, idle, exhausted or has reset since. Under 5 makes the window depleted (unavailable reason projected_empty)",
+    "projected_exhausted_at": "window of 5 hours or less: when the window's average burn would empty it, absent when that is after resets_at; on a routing entry the earliest across its windows",
+    "projected_headroom_percent": "routing entry: least headroom across its windows with projected_remaining_percent in place of a measured value where present; headroom_percent stays the measurement. projected_headroom_above_floor_percent subtracts floor_percent",
+    "burst_overlay": "--available from the cache: providers whose rows came from a burst-tier partial sample newer than latest.json (the sampler's few-minute readings of burning providers); [] when latest.json alone",
     "excluded": "--available only: usable pools the operator ruled out (analysis.excluded_pools), with the reason; never route to them",
     "disabled_services": "operator-disabled providers (config [disabled_services]) with the reason; no rows are collected for them — do not route to or spend them until the operator removes the entry",
     "hidden_pools": "operator-hidden pools (config [hidden_pools]) with the reason; rows are dropped at collection and omitted from human outputs and --available by default",
@@ -284,11 +299,64 @@ def window_remaining(window: Mapping[str, Any]) -> float | None:
 
 
 def window_depleted(window: Mapping[str, Any]) -> bool:
-    """True when the window is exhausted, or so near empty that work cannot finish on it."""
+    """True when the window is exhausted, or so near empty that work cannot finish on it.
+
+    A short window whose burn, carried forward to read time, leaves it under
+    NEAR_EMPTY_BELOW counts too (``projected_remaining_percent``).
+    """
     if window.get("state") in ("exhausted", "blocked"):
         return True
     rem = window_remaining(window)
-    return rem is not None and rem < NEAR_EMPTY_BELOW
+    if rem is not None and rem < NEAR_EMPTY_BELOW:
+        return True
+    projected = window.get("projected_remaining_percent")
+    return isinstance(projected, (int, float)) and projected < NEAR_EMPTY_BELOW
+
+
+def window_depleted_by_projection(window: Mapping[str, Any]) -> bool:
+    """Depleted only because of the read-time projection, not the measurement."""
+    if window.get("state") in ("exhausted", "blocked"):
+        return False
+    rem = window_remaining(window)
+    return window_depleted(window) and not (rem is not None and rem < NEAR_EMPTY_BELOW)
+
+
+def project_window(window: dict[str, Any], *, read_at: datetime | None, now: datetime) -> None:
+    """Set ``projected_remaining_percent`` / ``projected_exhausted_at`` on a short window.
+
+    The rate is the window's average so far (used percent over elapsed time),
+    carried from the reading's time to ``now``. Absent for long windows, a
+    reading under PROJECTION_MIN_AGE_SECONDS old, the first
+    PROJECTION_MIN_ELAPSED_FRACTION of a window, an idle or exhausted window,
+    or a window that has reset since the reading.
+    """
+    window.pop("projected_remaining_percent", None)
+    window.pop("projected_exhausted_at", None)
+    minutes = window.get("window_minutes")
+    resets = parse_dt(window.get("resets_at"))
+    rem = window_remaining(window)
+    if (
+        read_at is None
+        or resets is None
+        or rem is None
+        or not isinstance(minutes, (int, float))
+        or isinstance(minutes, bool)
+        or not 0 < minutes <= PROJECTION_MAX_WINDOW_MINUTES
+        or window.get("state") in ("exhausted", "blocked")
+        or now >= resets
+    ):
+        return
+    used = 100.0 - rem
+    span = float(minutes) * 60.0
+    elapsed = (read_at - (resets - timedelta(seconds=span))).total_seconds()
+    age = (now - read_at).total_seconds()
+    if used <= 0 or elapsed < span * PROJECTION_MIN_ELAPSED_FRACTION or age < PROJECTION_MIN_AGE_SECONDS:
+        return
+    rate = used / elapsed  # percent per second
+    window["projected_remaining_percent"] = round(max(0.0, rem - rate * age), 1)
+    exhausted_at = read_at + timedelta(seconds=rem / rate)
+    if exhausted_at < resets:
+        window["projected_exhausted_at"] = exhausted_at.isoformat()
 
 
 def _window_family_key(window: Mapping[str, Any]) -> str:
@@ -561,6 +629,9 @@ def enrich_account(
         for window in windows:
             if _note_matches(note, provider, window, reported_families):
                 _apply_note_to_window(window, note)
+    read_at = parse_dt(account.get("collected_at") or collected_at)
+    for window in windows:
+        project_window(window, read_at=read_at, now=now)
 
     applicable = [
         w for w in windows if w.get("quota_scope") != "model_sublimit" and w.get("pool_family") != "on_demand"
@@ -1394,7 +1465,7 @@ def burn_before_reset(
     }
 
 
-UNAVAILABLE_REASONS = ("exhausted", "near_empty", "rate_gated", "no_reading")
+UNAVAILABLE_REASONS = ("exhausted", "near_empty", "projected_empty", "rate_gated", "no_reading")
 
 
 def _unavailable_detail(
@@ -1439,6 +1510,8 @@ def _unavailable_detail(
         reason = "rate_gated"
     elif is_blocked or any(w.get("state") in ("exhausted", "blocked") for w in depleted):
         reason = "exhausted"
+    elif depleted and all(window_depleted_by_projection(w) for w in depleted):
+        reason = "projected_empty"
     elif depleted:
         reason = "near_empty"
     elif isinstance(key_pool, dict) and not key_pool.get("usable") and parse_dt(key_pool.get("available_at")):
@@ -1628,6 +1701,26 @@ def pool_entries(
                     2,
                 )
             headroom_percent = effective_headroom(binding) if binding else None
+            # The measured headroom stays the headline; the projection says how
+            # much is likely left now (the lowest window, measured or projected).
+            projected = [w for w in numbered if isinstance(w.get("projected_remaining_percent"), (int, float))]
+            projected_headroom: float | None = None
+            projected_exhausted_at: str | None = None
+            if projected:
+                share_of = [
+                    min(
+                        effective_headroom(w),
+                        float(w["projected_remaining_percent"])
+                        * float(w.get("max_share_of_parent_percent", 100.0))
+                        / 100.0,
+                    )
+                    if w in projected
+                    else effective_headroom(w)
+                    for w in numbered
+                ]
+                projected_headroom = round(min(share_of), 1)
+                times = [str(w["projected_exhausted_at"]) for w in projected if w.get("projected_exhausted_at")]
+                projected_exhausted_at = min(times, key=lambda t: parse_dt(t) or now) if times else None
             floor_percent = account.get("floor_percent")
             floor_basis = account.get("floor_basis")
             if not isinstance(floor_percent, (int, float)) or floor_basis not in FLOOR_BASES:
@@ -1695,6 +1788,15 @@ def pool_entries(
                     "headroom_above_floor_percent": (
                         round(headroom_percent - floor_percent, 6) if headroom_percent is not None else None
                     ),
+                    **(
+                        {
+                            "projected_headroom_percent": projected_headroom,
+                            "projected_headroom_above_floor_percent": round(projected_headroom - floor_percent, 1),
+                        }
+                        if projected_headroom is not None
+                        else {}
+                    ),
+                    **({"projected_exhausted_at": projected_exhausted_at} if projected_exhausted_at else {}),
                     **({"monthly_price": monthly_price} if monthly_price is not None else {}),
                     **({"headroom_usd": headroom_usd} if headroom_usd is not None else {}),
                     **(
