@@ -12,6 +12,26 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+## [5.11.4] - 2026-12-19
+
+### Added
+
+- Show Copilot Free chat credits and completion quota when GitHub reports both.
+  Routing uses the chat allowance ([#99](https://github.com/frdminc/aiuse/pull/99)).
+
+### Changed
+
+- Raise the display priority of valuable remaining quota as a window approaches
+  reset. The final 18 hours get a progressively stronger boost, using the
+  configured plan price ([#100](https://github.com/frdminc/aiuse/pull/100)).
+
+### Fixed
+
+- Keep named collector-error accounts visible in the unavailable routing list,
+  with the collector error as the reason ([#95](https://github.com/frdminc/aiuse/pull/95)).
+- Treat missing deprecated caam and OpenUsage.sh binaries as optional so
+  installed collectors still run ([#102](https://github.com/frdminc/aiuse/pull/102)).
+
 ## [5.11.3] - 2026-12-19
 
 ### Changed
@@ -1053,6 +1073,7 @@ monthly_spend_limit = 100`). Anchors the spend meter in the `MONTH` column
 - Stale-window hygiene: reset-passed cached windows are dropped, old cswap
   hydration expires, and `watch` survives a `brew upgrade`.
 
+[5.11.4]: https://github.com/frdminc/aiuse/compare/v5.11.3...v5.11.4
 [5.11.3]: https://github.com/frdminc/aiuse/compare/v5.11.2...v5.11.3
 [5.11.2]: https://github.com/frdminc/aiuse/compare/v5.11.1...v5.11.2
 [5.1.3]: https://github.com/djbclark/aiuse/compare/v5.1.2...v5.1.3
