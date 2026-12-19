@@ -39,7 +39,7 @@ aggregator CLI). Install all seven with:
 
 Git tag **`v2.0.0`** is historical (pre-rename `src/ai/`). First renamed PyPI
 release was **`2.1.0`** (API token). **`2.1.1`** was the first release uploaded
-by GitHub Actions via Trusted Publishing. Current published release: **`5.11.2`**.
+by GitHub Actions via Trusted Publishing. Current published release: **`5.11.3`**.
 
 ## Install (end users)
 
