@@ -2787,7 +2787,7 @@ def test_matrix_acct_column_capped_at_9_chars():
     ("provider", "window_label", "expected_scope"),
     [
         ("codex", "Codex weekly", "codex"),
-        ("pi", "OpenAI API credits", "org-payg"),
+        ("pi", "OpenAI API credits", "api-spend"),
         ("antigravity", "Gemini 4 Argon weekly", "gemini-argon"),
         ("cursor", "Total", "total"),
     ],

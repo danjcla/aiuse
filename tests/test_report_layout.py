@@ -414,13 +414,13 @@ def test_codex_openai_api_row_hides_reset_credits_and_explains_no_reset():
     # A count of Codex limit-window resets, not dollars (2026-12-19: "1 reset
     # credits" beside a dollar balance read as money).
     assert by_scope["codex"].tail_note == "3 limit resets"
-    assert by_scope["api-credits"].tail_note is None
+    assert by_scope["api-balance"].tail_note is None
     # A Pro plan's API credits refill monthly: never "no reset".
-    assert by_scope["api-credits"].note == "↓ 0 credits · monthly grant, date unset"
+    assert by_scope["api-balance"].note == "↓ 0 credits · monthly grant, date unset"
 
     text = render_clock_matrix([], snapshot=snap, color=False, width=200)
-    api_line = _row_line(text, "api-credits")
-    sub_line = next(line for line in text.splitlines() if "openai" in line and "api-credits" not in line)
+    api_line = _row_line(text, "api-balance")
+    sub_line = next(line for line in text.splitlines() if "openai" in line and "api-balance" not in line)
     assert "3 limit resets" in sub_line
     assert "3 limit resets" not in api_line
     assert "* [↓ 0 credits · monthly grant, date unset]" in api_line
@@ -457,7 +457,7 @@ def test_codex_limit_resets_old_note_wording_and_non_monthly_plan():
     rows = _build_matrix_rows([], Snapshot(collected_at=now, accounts=[codex]), {})
     by_scope = {row.scope: row for row in rows}
     assert by_scope["codex"].tail_note == "2 limit resets"
-    assert by_scope["api-credits"].note == "↓ 12.5 credits · prepaid (no reset)"
+    assert by_scope["api-balance"].note == "↓ 12.5 credits · prepaid (no reset)"
 
 
 def test_codex_openai_api_row_shows_expiry_countdown_when_configured():
@@ -481,7 +481,7 @@ def test_codex_openai_api_row_shows_expiry_countdown_when_configured():
     snap = Snapshot(collected_at=now, accounts=[codex])
     rows = _build_matrix_rows([], snap, {})
     by_scope = {row.scope: row for row in rows}
-    assert by_scope["api-credits"].note == "↓ 62.55 credits · expires in ~251d 12h"
+    assert by_scope["api-balance"].note == "↓ 62.55 credits · expires in ~251d 12h"
 
 
 def test_empty_codex_openai_api_row_keeps_expiry_as_note():
@@ -504,9 +504,85 @@ def test_empty_codex_openai_api_row_keeps_expiry_as_note():
     )
     snap = Snapshot(collected_at=now, accounts=[codex])
     rows = _build_matrix_rows([], snap, {})
-    row = next(row for row in rows if row.scope == "api-credits")
+    row = next(row for row in rows if row.scope == "api-balance")
     assert not row.clocks
     assert row.note == "↓ 0 credits · expires in ~7d 12h"
     assert "* [↓ 0 credits · expires in ~7d 12h]" in _row_line(
-        render_clock_matrix([], snapshot=snap, color=False, width=200), "api-credits"
+        render_clock_matrix([], snapshot=snap, color=False, width=200), "api-balance"
     )
+
+
+def _funding_snapshot(*, second_codex: bool = False) -> Snapshot:
+    now = utcnow()
+    org = codexbar._from_row(
+        {
+            "provider": "openai",
+            "source": "admin-api",
+            "account": "CodexBar",
+            "usage": {
+                "updatedAt": now.isoformat(),
+                "providerCost": {"used": 200.14, "limit": 0, "currencyCode": "USD", "period": "Last 30 days"},
+                "primary": {"usedPercent": 0},
+                "openAIAPIUsage": {"historyDays": 30},
+            },
+        }
+    )
+    assert org is not None
+
+    def codex(name: str) -> AccountUsage:
+        return AccountUsage(
+            source="codexbar",
+            provider="codex",
+            account=name,
+            plan="pro",
+            credits_remaining=0.0,
+            windows=[
+                QuotaWindow(
+                    label="Codex weekly quota (2)",
+                    window_id="secondary",
+                    used_percent=4.0,
+                    remaining_percent=96.0,
+                    resets_at=now + timedelta(days=5),
+                    window_minutes=10080,
+                ),
+                QuotaWindow(
+                    label="OpenAI API credits",
+                    window_id="codex-api-credits",
+                    used_percent=None,
+                    remaining_percent=0.0,
+                    raw={"credits_remaining": 0.0},
+                ),
+            ],
+        )
+
+    accounts = [org, codex("user@example.com")]
+    if second_codex:
+        accounts.append(codex("other@example.com"))
+    return Snapshot(collected_at=now, accounts=accounts)
+
+
+def test_openai_api_balance_and_spend_rows_are_paired_under_one_pool():
+    # 2026-12-19: one $200 wallet read as "openai api-credits 0 credits" and
+    # "openai-api CodexBar org-payg 200u", with nothing tying the two rows.
+    rows = _build_matrix_rows([], _funding_snapshot(), {"plans": {"pi": {"monthly_spend_limit": 200}}})
+    scopes = [row.scope for row in rows]
+    spend_at = scopes.index("api-spend")
+    assert scopes[spend_at + 1] == "api-balance", "the balance row sits right under the spend row"
+    spend, balance = rows[spend_at], rows[spend_at + 1]
+    assert spend.service == balance.service == "openai-api"
+    assert spend.account == "—"  # CodexBar is the collector, not an account
+    assert balance.note is not None and balance.note.endswith("· same funds as api-spend")
+    assert "same funds as api-balance" in ((spend.tail_note or "") + (spend.note or ""))
+    codex_row = next(row for row in rows if row.scope == "codex")
+    assert codex_row.service == "openai"
+    text = render_clock_matrix([], snapshot=_funding_snapshot(), color=False, width=220)
+    assert "org-payg" not in text and "api-credits" not in text
+
+
+def test_openai_funding_rows_are_not_paired_when_the_balance_is_ambiguous():
+    rows = _build_matrix_rows([], _funding_snapshot(second_codex=True), {})
+    balances = [row for row in rows if row.scope == "api-balance"]
+    assert len(balances) == 2
+    assert all(row.service == "openai" for row in balances)
+    assert not any("same funds" in ((row.note or "") + (row.tail_note or "")) for row in rows)
+    assert next(row for row in rows if row.scope == "api-spend").account == "—"

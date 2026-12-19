@@ -364,7 +364,7 @@ enabled = false
 # granted_at = "2026-10-13"
 # next_credit_at = "2026-11-06"  # claude.ai Billing → API credits → Next credit
 
-# Codex / OpenAI credits (the api-credits row): CodexBar reports a balance and no date, so
+# Codex / OpenAI credits (the api-balance row): CodexBar reports a balance and no date, so
 # record one to get a countdown. expires_at is a static anchor date (UTC midnight when
 # date-only): once it has passed, whole months (repeat_months, default 1) are added until
 # it is in the future, counted from the anchor, so it never needs editing for a monthly
