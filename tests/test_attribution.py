@@ -275,6 +275,83 @@ def test_partial_config_does_not_re_enable_a_source_the_operator_disabled():
     assert cfg["collectors"]["cswap"]["enabled"] is False
 
 
+# 2026-12-19 vps-hub: omp (CodexBar spells it "claudeplatform") and opencode-go
+# (native collector) were hot together. The CodexBar list became the run-wide
+# provider filter, so every burst refresh dropped opencode-go silently.
+_MIXED_HOT = [{"provider": "omp", "source": "codexbar"}, {"provider": "opencode-go", "source": "opencode_go"}]
+
+
+def test_partial_config_scope_keeps_hot_providers_other_collectors_serve():
+    from aiuse.config import requested_providers
+
+    cfg = sampler.partial_config(
+        load_config_from_defaults(), _MIXED_HOT, codexbar_enabled=lambda: ["claudeplatform", "codex"]
+    )
+    assert cfg["collectors"]["codexbar"]["providers"] == "claudeplatform"
+    assert requested_providers(cfg) == frozenset({"omp", "opencode-go"})
+
+
+def test_partial_sample_runs_the_native_collector_beside_a_codexbar_spelling(monkeypatch):
+    from aiuse.collectors import runner
+
+    ran: list[str] = []
+
+    def fake_go(**kw):
+        ran.append("opencode_go")
+        return [
+            AccountUsage(
+                source="opencode_go",
+                provider="opencode-go",
+                account="dclark",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[QuotaWindow(label="OpenCode Go 5-hour", used_percent=75.0, window_minutes=300)],
+            )
+        ]
+
+    def fake_codexbar(**kw):
+        ran.append(f"codexbar:{kw.get('providers')}")
+        return [
+            AccountUsage(
+                source="codexbar",
+                provider="omp",
+                account="x",
+                billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+                windows=[QuotaWindow(label="credits", used_percent=7.0)],
+            )
+        ]
+
+    monkeypatch.setattr(runner, "collect_opencode_go", fake_go)
+    monkeypatch.setattr(runner, "collect_codexbar", fake_codexbar)
+    monkeypatch.setattr("aiuse.openai_cost.refresh_during_collection", lambda *a, **k: None)
+    config = load_config_from_defaults()
+    config["collectors"]["opencode_go"] = {"enabled": True}
+    cfg = sampler.partial_config(config, _MIXED_HOT, codexbar_enabled=lambda: ["claudeplatform"])
+    snap = runner._run_collectors(cfg)
+    assert sorted(ran) == ["codexbar:claudeplatform", "opencode_go"]
+    assert {(a.provider, a.account) for a in snap.accounts} == {("omp", "x"), ("opencode-go", "dclark")}
+
+
+def test_partial_sample_line_names_a_hot_provider_that_returned_no_rows(monkeypatch):
+    monkeypatch.setattr(ledger, "ledger_enabled", lambda config=None: False)
+    state = {
+        "tier": "burst",
+        "last_sample_at": T0.isoformat(),
+        "last_full_at": T0.isoformat(),
+        "hot": _MIXED_HOT,
+    }
+    sampler.save_state(state)
+    monkeypatch.setattr(sampler, "partial_config", lambda config, hot: config)
+
+    def collect(config):
+        return _snapshot(T0 + timedelta(minutes=6), {"weekly": 7.0}, provider="omp")
+
+    out = _Out()
+    config = load_config_from_defaults()
+    assert sampler.run_sample(config, now=T0 + timedelta(minutes=6), collect=collect, stdout=out) == 0
+    assert out.lines[-1].startswith("2026-09-25T14:06:00Z partial(omp,opencode-go)")
+    assert out.lines[-1].endswith("empty: opencode-go")
+
+
 def load_config_from_defaults() -> dict[str, Any]:
     return json.loads(json.dumps(DEFAULT_CONFIG))
 

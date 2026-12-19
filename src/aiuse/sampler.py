@@ -30,7 +30,7 @@ from typing import Any, Callable, Mapping
 
 from aiuse import ledger
 from aiuse.analysis import history
-from aiuse.config import DEFAULT_CONFIG, KNOWN_COLLECTOR_KEYS, timeout_for
+from aiuse.config import DEFAULT_CONFIG, KNOWN_COLLECTOR_KEYS, SAMPLE_SCOPE_KEY, timeout_for
 from aiuse.models import PROVIDER_ID_ALIASES, Snapshot, canonical_provider, effective_window_minutes, utcnow
 
 TIERS = ("idle", "active", "burst")
@@ -405,6 +405,9 @@ def partial_config(
             collectors["codexbar"]["providers"] = ",".join(wanted)
         else:
             collectors["codexbar"]["providers"] = ",".join(sorted(providers))
+    # The CodexBar list above names only CodexBar's providers; the run-wide
+    # filter must still keep the hot providers other collectors serve.
+    cfg[SAMPLE_SCOPE_KEY] = sorted(providers)
     return cfg
 
 
@@ -528,6 +531,13 @@ def run_sample(
         ]
         if new_state.get("moved"):
             parts.append("moved: " + "; ".join(new_state["moved"][:4]))
+        if partial:
+            # A hot provider that came back with no rows is otherwise invisible:
+            # the partial file just lacks it (2026-12-19 opencode-go).
+            got = {canonical_provider(a.provider) for a in snapshot.accounts}
+            empty = sorted({canonical_provider(p) for p in hot_providers} - got)
+            if empty:
+                parts.append(f"empty: {','.join(empty)}")
         if ledger_error:
             parts.append(f"ledger error: {ledger_error[:120]}")
         print(" ".join(parts), file=out)
