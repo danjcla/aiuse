@@ -192,6 +192,10 @@ def _cursor_matrix_used_percent(
     return max(0.0, 100.0 - effective_left)
 
 
+# SCOPE names of the two OpenAI API wallet meters (pace.POOL_SCOPE_LABELS).
+_FUNDING_BALANCE = "api-balance"
+_FUNDING_SPEND = "api-spend"
+
 # Codex limit-window reset counts; the old wording stays readable in cached snapshots.
 _CODEX_LIMIT_RESETS_PREFIXES = ("Codex limit resets: ", "Codex reset credits: ")
 
@@ -1187,10 +1191,10 @@ def _services_needing_scope(rows: list[_MatrixRow]) -> set[str]:
     by_service: dict[str, set[str]] = {}
     for row in rows:
         by_service.setdefault(row.service, set()).add(row.scope)
-    # The OpenAI funding meters (Codex prepaid credits, org PAYG spend) share
-    # no service name with each other, so a plain "more than one scope" test
-    # hides the label that tells them apart. Always show those scopes.
-    funding = {"api-credits", "org-payg"}
+    # The OpenAI funding meters (balance, 30-day spend) can sit alone in their
+    # service, where a plain "more than one scope" test would hide the label
+    # that says which meter a row is. Always show those scopes.
+    funding = {_FUNDING_BALANCE, _FUNDING_SPEND}
     return {service for service, scopes in by_service.items() if len(scopes) > 1 or scopes & funding}
 
 
@@ -2078,7 +2082,41 @@ def _build_matrix_rows(
 
     _disambiguate_accounts(rows)
     rows.sort(key=lambda r: r.sort_key)
+    _pair_openai_funding(rows)
     return rows
+
+
+def _pair_openai_funding(rows: list[_MatrixRow]) -> None:
+    """Show the two meters of one OpenAI API wallet as a pair.
+
+    The Codex credit balance (``api-balance``, reported under the ChatGPT
+    login) and the organization's 30-day spend (``api-spend``) meter the same
+    money (2026-12-19: a spent $200 Pro grant read as ``0 credits`` on one
+    row and ``200u`` on another, under different POOL names). Display only:
+    the balance row moves under POOL ``openai-api`` next to the spend row,
+    the spend row's ACCT drops the collector name CodexBar (it is not an
+    account), and each says which row it pairs with.
+    """
+    for row in rows:
+        if row.scope == _FUNDING_SPEND and (row.account_full or "").casefold() == "codexbar":
+            row.account = "—"
+    balance = [r for r in rows if r.scope == _FUNDING_BALANCE]
+    spend = [r for r in rows if r.scope == _FUNDING_SPEND]
+    if len(balance) != 1 or len(spend) != 1:
+        return  # several orgs or logins: no way to say which pairs
+    bal, sp = balance[0], spend[0]
+    bal.service = sp.service
+    tag_bal, tag_sp = f"same funds as {_FUNDING_SPEND}", f"same funds as {_FUNDING_BALANCE}"
+    if bal.note:
+        bal.note = f"{bal.note} · {tag_bal}"
+    else:
+        bal.tail_note = f"{bal.tail_note} · {tag_bal}" if bal.tail_note else tag_bal
+    if sp.note:
+        sp.note = f"{sp.note} · {tag_sp}"
+    else:
+        sp.tail_note = f"{sp.tail_note} · {tag_sp}" if sp.tail_note else tag_sp
+    rows.remove(bal)
+    rows.insert(rows.index(sp) + 1, bal)
 
 
 def _row_from_alert(

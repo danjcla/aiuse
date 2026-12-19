@@ -39,7 +39,7 @@ def test_api_costs_are_not_prepaid_balance_or_subscription_quota(used, limit):
     assert account.balance_usd is None
     assert account.windows == []
     assert account.collected_at == NOW
-    assert matrix_pool_scope("", provider=account.provider) == "org-payg"
+    assert matrix_pool_scope("", provider=account.provider) == "api-spend"
     assert canonical_provider("openai") == "pi"
     assert canonical_provider("openai-codex") == "codex"
 

@@ -118,7 +118,7 @@ def test_normalized_pool_and_scope_names_and_omp_disabled():
     assert provider_display_name("pi") == "openai-api"
     assert provider_display_name("omp") == "claude-api"
     assert matrix_pool_scope("", provider="codex") == "codex"
-    assert matrix_pool_scope("pi_codex_api", provider="pi") == "org-payg"
+    assert matrix_pool_scope("pi_codex_api", provider="pi") == "api-spend"
     assert matrix_pool_scope("omp_claude", provider="omp") == "—"
     assert DEFAULT_CONFIG["collectors"]["omp_agent_db"]["enabled"] is False
 
