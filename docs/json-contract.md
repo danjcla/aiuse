@@ -1075,8 +1075,11 @@ last. `available`, `excluded`, `fresh` and `stale_pools` are unchanged.
   (an agent note, a spend limit), including a spent Cursor monthly ceiling.
 - `near_empty`: a window has under 5% left but none is exhausted (work cannot
   finish on it, so `usable_now` is false).
-- `no_reading`: nothing to route on: every window unknown, no data for the
-  family, or the reading is frozen (`measurement_frozen`).
+- `no_reading`: nothing to route on. Every window is unknown, the family has no
+  data, or the reading is frozen (`measurement_frozen`). A named account whose
+  collector reports an error without quota windows also appears here, with null
+  headroom and reset. The full `aiuse --json` account row carries the collector
+  error.
 
 ```json
 {
