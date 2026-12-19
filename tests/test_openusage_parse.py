@@ -151,6 +151,7 @@ def test_openusage_opencode_estimated_resources_get_local_cap_note():
 
 
 def test_openusage_sh_uses_only_explicit_quota_metrics(monkeypatch):
+    monkeypatch.setattr("aiuse.collectors.openusage_sh.which", lambda _name: "openusage-sh")
     monkeypatch.setattr(
         "aiuse.collectors.openusage_sh.run_json",
         lambda *_args, **_kwargs: {
@@ -177,6 +178,7 @@ def test_openusage_sh_uses_only_explicit_quota_metrics(monkeypatch):
 
 
 def test_openusage_sh_deduplicates_identical_windows_and_labels_cursor_metrics(monkeypatch):
+    monkeypatch.setattr("aiuse.collectors.openusage_sh.which", lambda _name: "openusage-sh")
     monkeypatch.setattr(
         "aiuse.collectors.openusage_sh.run_json",
         lambda *_args, **_kwargs: {

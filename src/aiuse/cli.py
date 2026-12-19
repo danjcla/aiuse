@@ -25,6 +25,7 @@ from aiuse.collectors.base import which
 from aiuse.collectors.runner import run_collectors
 from aiuse.config import (
     DEFAULT_SUBPROCESS_TIMEOUT,
+    DEPRECATED_COLLECTORS,
     canonical_disabled_services,
     collector_health_url,
     default_config_dir,
@@ -1003,13 +1004,15 @@ def probe_tool_version(
 
 
 def check_dependencies(config: dict[str, Any]) -> list[str]:
-    """Return a list of missing CLI commands for enabled collectors."""
+    """Return missing CLI commands for enabled, supported collectors."""
     from aiuse.collectors.base import which
 
     missing = []
     for key, cmd, _ in _EXTERNAL_TOOLS:
-        if key == "openusage_ai":
-            continue  # OpenUsage can serve loopback HTTP without a CLI on PATH
+        # Deprecated sources are collected when installed. Their absence
+        # should leave the supported sources free to return their readings.
+        if key in DEPRECATED_COLLECTORS:
+            continue
         if _collector_enabled(config, key):
             if not which(cmd):
                 missing.append(cmd)
@@ -1112,8 +1115,9 @@ def diagnose(
                         f"CLI not on PATH and HTTP probe failed ({health}) "
                         "(install OpenUsage.app + Settings→Command Line, or leave app running)"
                     )
-                    problems += 1
-            elif enabled:
+            if enabled and collector_key in DEPRECATED_COLLECTORS and status == "MISSING":
+                detail += " (optional collector)"
+            elif enabled and status == "MISSING":
                 problems += 1
         flag = "enabled" if enabled else "disabled in config"
         lines.append(f"  {collector_key:<14} {status:<8} {detail}  [{flag}]")
