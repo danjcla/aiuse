@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from aiuse.models import AccountUsage, BillingKind, QuotaWindow, parse_dt
 
-from .base import CollectorError, run_json
+from .base import CollectorError, CollectorNotInstalled, run_json, which
 
 _PROVIDER_ALIASES = {"claude_code": "claude", "opencode": "opencode-go"}
 _QUOTA_METRIC_PREFIXES = ("rate_limit_", "plan_percent_used", "plan_auto_percent_used", "plan_api_percent_used")
@@ -35,6 +35,8 @@ def collect_openusage_sh(*, timeout: float = 90.0) -> list[AccountUsage]:
     Only explicit subscription/rate-limit percentage metrics become quota
     windows; local token/cost estimates never drive aiuse's use-or-lose ladder.
     """
+    if not which("openusage-sh"):
+        raise CollectorNotInstalled("openusage-sh not found on PATH")
     payload = run_json(["openusage-sh", "export", "--output", "-", "--format", "json"], timeout=timeout)
     if not isinstance(payload, dict) or not isinstance(payload.get("snapshots"), list):
         raise CollectorError("OpenUsage.sh export missing snapshots[]")
