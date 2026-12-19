@@ -3,8 +3,8 @@ class Aiuse < Formula
 
   desc "Aggregate AI subscription quotas and flag use-it-or-lose-it allotments"
   homepage "https://github.com/frdminc/aiuse"
-  url "https://github.com/frdminc/aiuse/archive/refs/tags/v5.11.2.tar.gz"
-  sha256 "8279b92872b9437983dfed02adfed56c7ce3c633cc9cd8ed06e5c7488bd5a238"
+  url "https://github.com/frdminc/aiuse/archive/refs/tags/v5.11.3.tar.gz"
+  sha256 "7cf679469b3f6127dd6cc39a0658cd7c42464dcbcab843fd8a6c03d6b8a4bdbd"
   license "MIT"
   head "https://github.com/frdminc/aiuse.git", branch: "main"
 
