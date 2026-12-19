@@ -1,8 +1,14 @@
 # Codex / OpenAI credits: expiry countdown
 
 The matrix `api-credits` row is the Codex CLI `credits` balance. CodexBar reports a
-remaining figure and no date, so by default the row reads `prepaid (no reset)`. Record the
-date yourself in the config to get a day countdown.
+remaining figure and no date, so by default the row reads `monthly grant, date unset` on a
+ChatGPT Pro or Business plan (the API subscription benefit refills at renewal) and
+`prepaid (no reset)` otherwise. Record the date yourself in the config to get a day
+countdown.
+
+The `codex` row's `N limit resets` tail (`codexResetCredits`, "Codex limit resets: N
+available." in notes) counts Codex usage-limit resets. It is not money and not this
+balance; before 2026-12-19 it read `N reset credits`.
 
 ## When do the credits lapse? (checked 2026-12-05)
 
@@ -35,7 +41,7 @@ The date is written once and never needs editing for a monthly lapse: when `expi
 passed, whole months are added (`repeat_months` at a time, counted from the configured date so
 a 31st clamps to Feb 28 and returns to Mar 31; the time of day is kept) until the result is
 in the future. With `repeat_months = 0` a past date is a one-off: a note says it has lapsed
-and the row falls back to `prepaid (no reset)`. A fixed future `expires_at` wins over
+and the row falls back to its default text. A fixed future `expires_at` wins over
 `monthly_day`.
 
 The row then reads `↓ 62.55 credits · expires in ~11d 8h` (`~` marks a date-only estimate;

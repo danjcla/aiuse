@@ -29,6 +29,7 @@ from aiuse.models import (
     UsageCredits,
     canonical_provider,
     classify_window_minutes,
+    codex_credits_note,
     keep_copilot_report_window,
     parse_dt,
     utcnow,
@@ -1571,7 +1572,7 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
     if isinstance(reset_credits, dict):
         avail_resets = reset_credits.get("availableCount")
         if isinstance(avail_resets, int) and not isinstance(avail_resets, bool) and avail_resets > 0:
-            notes.append(f"Codex reset credits: {avail_resets} available.")
+            notes.append(f"Codex limit resets: {avail_resets} available.")
     if provider == "zai" and isinstance(usage.get("details"), list):
         for section in usage["details"]:
             if not isinstance(section, dict):
@@ -1598,14 +1599,13 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
     # window's headroom for those API models.
     if provider == "codex" and credits_remaining is not None:
         rem_pct = 0.0 if credits_remaining <= 0 else None
-        shown_credits = 0.0 if credits_remaining == 0 else credits_remaining
         windows.append(
             QuotaWindow(
                 label="OpenAI API credits",
                 window_id="codex-api-credits",
                 used_percent=None,
                 remaining_percent=rem_pct,
-                reset_description=f"↓ {shown_credits:g} credits · prepaid (no reset)",
+                reset_description=codex_credits_note(credits_remaining, plan),
                 raw={"credits_remaining": credits_remaining},
             )
         )

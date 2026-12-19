@@ -411,16 +411,53 @@ def test_codex_openai_api_row_hides_reset_credits_and_explains_no_reset():
     snap = Snapshot(collected_at=now, accounts=[codex])
     rows = _build_matrix_rows([], snap, {})
     by_scope = {row.scope: row for row in rows}
-    assert by_scope["codex"].tail_note == "3 reset credits"
+    # A count of Codex limit-window resets, not dollars (2026-12-19: "1 reset
+    # credits" beside a dollar balance read as money).
+    assert by_scope["codex"].tail_note == "3 limit resets"
     assert by_scope["api-credits"].tail_note is None
-    assert by_scope["api-credits"].note == "↓ 0 credits · prepaid (no reset)"
+    # A Pro plan's API credits refill monthly: never "no reset".
+    assert by_scope["api-credits"].note == "↓ 0 credits · monthly grant, date unset"
 
     text = render_clock_matrix([], snapshot=snap, color=False, width=200)
     api_line = _row_line(text, "api-credits")
     sub_line = next(line for line in text.splitlines() if "openai" in line and "api-credits" not in line)
-    assert "3 reset credits" in sub_line
-    assert "3 reset credits" not in api_line
-    assert "* [↓ 0 credits · prepaid (no reset)]" in api_line
+    assert "3 limit resets" in sub_line
+    assert "3 limit resets" not in api_line
+    assert "* [↓ 0 credits · monthly grant, date unset]" in api_line
+    assert "no reset" not in api_line
+
+
+def test_codex_limit_resets_old_note_wording_and_non_monthly_plan():
+    now = utcnow()
+    codex = AccountUsage(
+        source="codexbar",
+        provider="codex",
+        account="user@example.com",
+        plan="plus",
+        credits_remaining=12.5,
+        notes=["Codex reset credits: 2 available."],  # a snapshot written before the rename
+        windows=[
+            QuotaWindow(
+                label="Codex weekly quota (2)",
+                window_id="secondary",
+                used_percent=4.0,
+                remaining_percent=96.0,
+                resets_at=now + timedelta(days=5),
+                window_minutes=10080,
+            ),
+            QuotaWindow(
+                label="OpenAI API credits",
+                window_id="codex-api-credits",
+                used_percent=None,
+                remaining_percent=None,
+                raw={"credits_remaining": 12.5},
+            ),
+        ],
+    )
+    rows = _build_matrix_rows([], Snapshot(collected_at=now, accounts=[codex]), {})
+    by_scope = {row.scope: row for row in rows}
+    assert by_scope["codex"].tail_note == "2 limit resets"
+    assert by_scope["api-credits"].note == "↓ 12.5 credits · prepaid (no reset)"
 
 
 def test_codex_openai_api_row_shows_expiry_countdown_when_configured():

@@ -1016,3 +1016,23 @@ class Snapshot:
         if self.aiuse_version:
             body["aiuse_version"] = self.aiuse_version
         return body
+
+
+# ChatGPT plans whose "API subscription benefit" grants API credits each
+# billing cycle (lapsing at renewal, no rollover): docs/openai-credits-expiry.md.
+_MONTHLY_API_CREDIT_PLANS = frozenset({"pro", "business"})
+
+
+def codex_credits_note(remaining: float | None, plan: str | None) -> str:
+    """Matrix/reset text for an unconfigured Codex API-credit balance.
+
+    Pro and Business credits refill at the plan's renewal, so "no reset" would
+    be false (2026-12-19: a $200 Pro grant read as "prepaid (no reset)"); the
+    renewal day is not reported, hence "date unset" until ``[credits.codex]``
+    names it. Other balances are purchased or promotional prepaid credit.
+    """
+    monthly = (plan or "").strip().casefold() in _MONTHLY_API_CREDIT_PLANS
+    tail = "monthly grant, date unset" if monthly else "prepaid (no reset)"
+    if remaining is None:
+        return f"credits · {tail}"
+    return f"↓ {(0.0 if remaining == 0 else remaining):g} credits · {tail}"

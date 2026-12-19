@@ -65,6 +65,7 @@ from aiuse.models import (
     canonical_provider,
     classify_window_minutes,
     claude_model_scope,
+    codex_credits_note,
     effective_window_minutes,
     infer_window_clock,
     parse_dt,
@@ -189,6 +190,10 @@ def _cursor_matrix_used_percent(
     if effective_left is None:
         return used
     return max(0.0, 100.0 - effective_left)
+
+
+# Codex limit-window reset counts; the old wording stays readable in cached snapshots.
+_CODEX_LIMIT_RESETS_PREFIXES = ("Codex limit resets: ", "Codex reset credits: ")
 
 
 @dataclass
@@ -1859,9 +1864,7 @@ def _build_matrix_rows(
                             break
                     if rem is None and account.credits_remaining is not None:
                         rem = 0.0 if account.credits_remaining == 0 else float(account.credits_remaining)
-                    note = (
-                        f"↓ {rem:g} credits · prepaid (no reset)" if rem is not None else "prepaid credits · no reset"
-                    )
+                    note = codex_credits_note(rem, account.plan)
             wallet = _overage_remaining_usd(account)
             if wallet is not None and _matrix_row_shows_wallet(account, pool_id):
                 # A wallet is inventory, not a clock: it annotates the row
@@ -1880,12 +1883,14 @@ def _build_matrix_rows(
                 for note_line in account.notes:
                     if (
                         pool_id != "codex_openai_api"
-                        and note_line.startswith("Codex reset credits: ")
+                        and note_line.startswith(_CODEX_LIMIT_RESETS_PREFIXES)
                         and note_line.endswith(" available.")
                     ):
-                        count = note_line[len("Codex reset credits: ") : -len(" available.")].strip()
+                        prefix = next(p for p in _CODEX_LIMIT_RESETS_PREFIXES if note_line.startswith(p))
+                        count = note_line[len(prefix) : -len(" available.")].strip()
                         if count:
-                            tail_note = f"{count} reset credits"
+                            # Not dollars: Codex limit-window resets (codexResetCredits).
+                            tail_note = f"{count} limit resets"
                             break
                     if note_line.startswith("Z.ai quota rate: "):
                         rate = note_line[len("Z.ai quota rate: ") :].split("(", 1)[0].rstrip(".").strip()
