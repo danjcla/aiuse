@@ -292,6 +292,29 @@ def test_envelope_unavailable_is_an_empty_list_when_everything_is_usable(tmp_pat
     assert payload["unavailable"] == []
 
 
+def test_envelope_keeps_a_named_account_when_the_collector_has_no_windows(tmp_path, capsys):
+    _write_cache(
+        [
+            _account("clinepass", "primary", error="ClinePass API error: HTTP 404"),
+            _account("clinepass", "ready", _window("ClinePass 5-hour", 80.0, 0.1, 300)),
+            _account("clinepass", "spent", _window("ClinePass 5-hour", 0.0, 0.1, 300)),
+            _account("codex", None, error="CodexBar is not installed"),
+        ]
+    )
+    payload = _payload(tmp_path, capsys)
+    assert [pool["account"] for pool in payload["available"]] == ["ready"]
+    spent, primary = payload["unavailable"]
+    assert spent["account"] == "spent"
+    assert spent["reason"] == "exhausted"
+    assert primary["provider"] == "clinepass"
+    assert primary["account"] == "primary"
+    assert primary["reason"] == "no_reading"
+    assert primary["recovery"] == "unknown"
+    assert primary["binding_window"] is None
+    assert primary["headroom_percent"] is None
+    assert primary["available_at"] is None
+
+
 def test_envelope_does_not_duplicate_an_excluded_pool(tmp_path, capsys):
     _write_cache(
         [

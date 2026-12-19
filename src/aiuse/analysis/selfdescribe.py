@@ -1594,7 +1594,11 @@ def pool_entries(
             by_family.setdefault(family, []).append(window)
             if window.get("models_hint"):
                 hints[family] = str(window["models_hint"])
-        if not by_family and account.get("budget_by_pool_family"):
+        # A named account with a collector error still needs an unavailable
+        # entry when its collector could not return any quota windows.
+        if not by_family and (
+            account.get("budget_by_pool_family") or (account.get("account") and account.get("error"))
+        ):
             by_family["default"] = []
         for family, windows in by_family.items():
             if family == "on_demand":
