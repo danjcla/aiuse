@@ -275,18 +275,49 @@ def save_snapshot(
 
 
 def _carried_accounts(providers: set[str], *, now: datetime, max_age: float) -> list[dict[str, Any]]:
-    """Rows of ``providers`` from the current latest.json, for a full sample that skipped them."""
+    """Newest rows of ``providers``, for a full sample that skipped them.
+
+    Starts from the current latest.json and takes any newer burst-tier reading
+    of the same account from the partial samples since then: a 12:12 burst
+    reading of exhaustion must not be replaced by the 12:00 full reading.
+    """
     previous = _read_snapshot_file(snapshot_dir() / "latest.json")
     if not previous:
         return []
     wanted = {canonical_provider(p) for p in providers}
-    fallback = previous.get("collected_at")
-    out: list[dict[str, Any]] = []
-    for account in previous.get("accounts") or []:
-        if not isinstance(account, dict) or canonical_provider(str(account.get("provider") or "")) not in wanted:
-            continue
+    newest: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
+
+    def consider(account: Any, fallback: Any, *, burst: bool) -> None:
+        if not isinstance(account, dict):
+            return
+        provider = canonical_provider(str(account.get("provider") or ""))
+        if provider not in wanted or (burst and (account.get("error") or not account.get("windows"))):
+            return
         read_at = parse_dt(account.get("collected_at") or fallback)
-        if read_at is None or (now - read_at).total_seconds() > max_age:
+        if read_at is None or read_at > now:
+            return
+        # The star on a Go account is a display marker for the active key.
+        key = (provider, str(account.get("account") or "").removeprefix("*").lstrip())
+        if key in newest and newest[key][0] >= read_at:
+            return
+        newest[key] = (read_at, account)
+
+    for account in previous.get("accounts") or []:
+        consider(account, previous.get("collected_at"), burst=False)
+    from aiuse.ledger import load_json_range  # ledger imports this module
+
+    since = parse_dt(previous.get("collected_at"))
+    try:
+        partials = load_json_range(partial_sample_dir(), since, now) if since is not None else []
+    except OSError:
+        partials = []
+    for sample in partials:
+        for account in sample.get("accounts") or []:
+            consider(account, sample.get("collected_at"), burst=True)
+
+    out: list[dict[str, Any]] = []
+    for read_at, account in newest.values():
+        if (now - read_at).total_seconds() > max_age:
             continue
         row = copy.deepcopy(account)
         row["collected_at"] = read_at.isoformat()

@@ -61,10 +61,14 @@ def _window_fingerprint(provider: str, window: Mapping[str, Any]) -> tuple[Any, 
     return (provider, family, minutes, round(float(used)), str(resets or ""))
 
 
-def _iter_account_windows(snap: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+def _iter_account_windows(snap: Mapping[str, Any], *, skip_carried: bool = False) -> list[tuple[str, dict[str, Any]]]:
     rows: list[tuple[str, dict[str, Any]]] = []
     for account in snap.get("accounts") or []:
         if not isinstance(account, dict):
+            continue
+        if skip_carried and account.get("carried_forward"):
+            # A copy of an earlier reading kept through a sampler cadence skip:
+            # not a new measurement, so it must not stretch a "frozen" span.
             continue
         provider = str(account.get("provider") or "")
         if not provider:
@@ -324,7 +328,7 @@ def apply_frozen_measurements(
     # fingerprint -> (oldest_seen, newest_seen)
     spans: dict[tuple[Any, ...], tuple[datetime, datetime]] = {}
     for collected, past in rows:
-        for provider, window in _iter_account_windows(past):
+        for provider, window in _iter_account_windows(past, skip_carried=True):
             fp = _window_fingerprint(provider, window)
             if fp is None or fp not in current_fps:
                 continue
