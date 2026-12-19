@@ -411,6 +411,112 @@ def test_run_watch_draws_rows_as_each_collector_finishes(monkeypatch):
     assert "muse" in partial.lower()
 
 
+def test_open_watch_board_reads_new_burst_without_collecting_again(monkeypatch):
+    from aiuse.analysis.history import save_snapshot, snapshot_dir
+
+    full_at = utcnow() - timedelta(minutes=5)
+
+    def go_account(name, used, measured_at):
+        return AccountUsage(
+            source="opencode_go",
+            provider="opencode-go",
+            account=name,
+            collected_at=measured_at,
+            billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+            windows=[
+                QuotaWindow(
+                    label="OpenCode Go 5-hour",
+                    used_percent=used,
+                    remaining_percent=100 - used,
+                    resets_at=full_at + timedelta(hours=4),
+                    window_minutes=300,
+                )
+            ],
+        )
+
+    full = Snapshot(
+        collected_at=full_at,
+        accounts=[go_account("dclark", 83, full_at), go_account("other", 10, full_at)],
+    )
+    save_snapshot(full, [])
+    latest = snapshot_dir() / "latest.json"
+    original = latest.read_bytes()
+    frames: list[str] = []
+    ranked: list[float | None] = []
+    starts = 0
+
+    class Worker:
+        def __init__(self, *_args, **_kwargs):
+            self.result = None
+
+        def start(self, *_args, **_kwargs):
+            nonlocal starts
+            starts += 1
+            self.result = full, []
+
+        def poll(self):
+            result, self.result = self.result, None
+            return result
+
+        def stop(self):
+            pass
+
+    class Reader:
+        def read(self):
+            if len(frames) == 1:
+                newer = full_at + timedelta(minutes=2)
+                burst = Snapshot(collected_at=newer, accounts=[go_account("*dclark", 100, newer)])
+                save_snapshot(burst, [], partial_providers=["opencode-go"])
+                # A later batch can carry an older per-account measurement.
+                carried = Snapshot(
+                    collected_at=newer + timedelta(minutes=1),
+                    accounts=[go_account("dclark", 91, full_at + timedelta(minutes=1))],
+                )
+                save_snapshot(carried, [], partial_providers=["opencode-go"])
+            return "q" if len(frames) >= 2 else None
+
+    class Live:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def update(self, renderable, **_kwargs):
+            frames.append(str(renderable))
+
+    def analyze(snapshot, _config):
+        ranked.append(snapshot.accounts[0].windows[0].remaining_percent)
+        return []
+
+    monkeypatch.setattr("aiuse.watch._WatchCollectionProcess", Worker)
+    monkeypatch.setattr("aiuse.watch.analyze_use_or_lose", analyze)
+    monkeypatch.setattr("aiuse.watch.maybe_local_runtime_alerts", lambda *_a, **_k: [])
+    monkeypatch.setattr("rich.live.Live", Live)
+    assert (
+        run_watch(
+            {"analysis": {"persist_snapshots": True}},
+            interval=600,
+            no_color=True,
+            stdout=StringIO(),
+            key_reader=Reader(),
+            now=lambda: 0.0,
+            sleep=lambda _s: None,
+            require_tty=False,
+        )
+        == 0
+    )
+    assert "83u/17l" in next(line for line in frames[0].splitlines() if "dclark" in line)
+    assert "100u/0l" in next(line for line in frames[1].splitlines() if "dclark" in line)
+    assert "10u/90l" in next(line for line in frames[1].splitlines() if "other" in line)
+    assert ranked == [0]
+    assert starts == 1
+    assert latest.read_bytes() == original
+
+
 def test_run_watch_stops_default_collection_process_on_quit(monkeypatch):
     instances = []
 
