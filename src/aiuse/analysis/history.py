@@ -239,12 +239,26 @@ def save_snapshot(
     if partial:
         payload["partial_providers"] = sorted(partial_providers or [])
     text = json.dumps(payload, indent=2, default=str) + "\n"
+    history_text = text
+    if any(isinstance(a, dict) and a.get("carried_forward") for a in snap_dict["accounts"]):
+        # Carried rows go to latest.json only. Every history reader (waste,
+        # late-cycle, frozen meters, burn rates, attribution) dates a row by
+        # its file's collected_at, so a copy in a timestamped file would be a
+        # new reading at a time nothing was measured.
+        measured = [a for a in snap_dict["accounts"] if not (isinstance(a, dict) and a.get("carried_forward"))]
+        history_payload = {
+            **payload,
+            "account_count": len(measured),
+            "accounts": measured,
+            "snapshot": {**payload["snapshot"], "accounts": measured},
+        }
+        history_text = json.dumps(history_payload, indent=2, default=str) + "\n"
 
     tmp_filepath = filepath.with_suffix(".tmp")
     fd = os.open(tmp_filepath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+            handle.write(history_text)
             handle.flush()
             os.fsync(handle.fileno())
         os.rename(tmp_filepath, filepath)

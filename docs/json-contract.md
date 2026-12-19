@@ -138,7 +138,10 @@ family. Provider-wide gate settings still apply to every pool on that provider.
   provider for sampler cadence/backoff copies that provider's rows from the
   previous `latest.json` instead of dropping them, keeping each row's own
   `collected_at`, so `age_seconds` and `fresh`/`stale` judge it. Rows older
-  than twice `sampling.max_empty_probe_interval` are not carried. A cadence
+  than twice `sampling.max_empty_probe_interval` are not carried. Carried rows are
+  written to `latest.json` only, never to the timestamped history files, and
+  are the newest reading per account, including burst samples since the last
+  full sample. A cadence
   skip is no longer recorded under `disabled_services`, which means operator
   disabled. Before this, such a provider vanished from `--available` until its
   next full sample (2026-12-19, opencode-go on vps-hub for about an hour).

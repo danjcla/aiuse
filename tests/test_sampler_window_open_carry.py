@@ -246,3 +246,15 @@ def test_carried_copies_are_not_evidence_of_a_frozen_meter(tmp_path):
     snap = enriched(carried)
     assert snap["accounts"][0].get("measurement_frozen") is not True
     assert snap["accounts"][0]["usable_now"] is True
+
+
+def test_carried_rows_stay_out_of_the_timestamped_history_file(tmp_path, monkeypatch):
+    # Codex review on #96: history analyses date rows by the file's
+    # collected_at, so a carried copy there would be a phantom reading.
+    latest = _run_skipping_go(tmp_path, monkeypatch, go_age=timedelta(minutes=40))
+    assert any(a.get("carried_forward") for a in latest["accounts"])
+    newest = history.load_recent_snapshots(max_count=1)[0]
+    assert newest["collected_at"] == latest["collected_at"]
+    assert [a["provider"] for a in newest["accounts"]] == ["claude"]
+    assert [a["provider"] for a in newest["snapshot"]["accounts"]] == ["claude"]
+    assert newest["account_count"] == 1
