@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from aiuse.analysis.pace import compute_pace, independent_pool_key
+from aiuse.analysis.pace import compute_pace, independent_pool_key, reset_pressure
 from aiuse.analysis.use_or_lose import (
     _DEFAULT_WAKING_HOURS,
     _compute_value_at_risk,
@@ -218,8 +218,8 @@ class _Pricing:
 
     ``slow`` rows rank by capacity: they are on course to run dry, so what counts
     is how much they hold. ``mid`` and ``use`` rows rank by waste per day until
-    reset (one-day floor), so an imminent
-    reset with real waste outranks a big window with days left; a row whose pace
+    reset, with a quadratic boost inside 18 hours, so an imminent reset with
+    real waste outranks a big window with days left; a row whose pace
     cannot project a waste share (unclocked window, an alert that carries no pace)
     ranks by its capacity, the most it could lose.
     """
@@ -294,8 +294,8 @@ class _Pricing:
         """Projected unused dollars per day for a ``mid`` or ``use`` row.
 
         Divide by days to reset, floored at one day to bound urgency near
-        expiry. Unknown or expired deadlines use a conservative 30-day
-        horizon. Omitting the horizon returns the unweighted dollar value.
+        expiry, and apply a bounded quadratic boost inside the last 18 hours.
+        Unknown or expired deadlines use a conservative 30-day horizon.
 
         ``waste_fraction`` is the pace's ``projected_waste_fraction``: the share of
         the window that will still be unspent at its reset.  With one, the row is
@@ -313,7 +313,7 @@ class _Pricing:
         # minute-scale reset jitter from overwhelming valuable monthly pools.
         # An unknown deadline provides no evidence of imminent expiry.
         horizon = 30.0 if days_until_reset is None or days_until_reset < 0 else max(1.0, days_until_reset)
-        return value / horizon
+        return value * (1.0 + 0.75 * reset_pressure(days_until_reset)) / horizon
 
     def window_at_risk_usd(
         self,

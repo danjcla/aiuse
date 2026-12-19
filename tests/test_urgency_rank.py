@@ -158,13 +158,17 @@ def test_imminent_5h_waste_outranks_an_on_pace_weekly_with_more_raw_dollars():
     assert pricing.capacity_usd("claude", "weekly@x.com", 60.0, WEEKLY) > 10 * pricing.capacity_usd(
         "claude", "short@x.com", 70.0, FIVE_HOUR
     )
-    # By waste the 5h window has $0.26 about to expire and the on-pace weekly one has nothing to lose.
-    assert _alert_queue_priority(short, pricing=pricing)[0] == pytest.approx(0.9 * 20 * _share(FIVE_HOUR) * 1.4)
+    # The 5h window has $0.26 about to expire before the reset boost. The
+    # on-pace weekly window has no projected waste.
+    expected_boost = 1.0 + 0.75 * (1.0 - 0.02 * 24 / 18) ** 2
+    assert _alert_queue_priority(short, pricing=pricing)[0] == pytest.approx(
+        0.9 * 20 * _share(FIVE_HOUR) * 1.4 * expected_boost
+    )
     assert _alert_queue_priority(weekly, pricing=pricing)[0] == 0.0
     rows = _build_matrix_rows([short, weekly], None, CONFIG)
     assert [r.band for r in rows] == [_BAND_USE, _BAND_USE]
     assert [r.account_full for r in rows] == ["weekly@x.com", "short@x.com"]  # rows sort ascending: best last
-    assert [r.queue_score for r in rows] == [75, 83]
+    assert [r.queue_score for r in rows] == [75, 85]
 
 
 def test_the_same_holds_for_windows_without_an_alert_which_the_board_paces_itself():
@@ -181,7 +185,7 @@ def test_the_same_holds_for_windows_without_an_alert_which_the_board_paces_itsel
     rows = _build_matrix_rows([], snapshot, CONFIG)
     assert [r.band for r in rows] == [_BAND_MID, _BAND_MID]
     assert [r.service for r in rows] == ["copilot", "claude"]
-    assert [r.queue_score for r in rows] == [50, 58]
+    assert [r.queue_score for r in rows] == [50, 59]
     # Capacity ($1.72 against $0.20) would have put the weekly window last.
     pricing = _Pricing.from_config(CONFIG)
     assert pricing.capacity_usd("copilot", None, 50.0, WEEKLY) > 8 * pricing.capacity_usd(
@@ -491,7 +495,9 @@ def test_reset_pressure_is_bounded_and_does_not_promote_stale_deadlines():
             _alert("copilot", None, "monthly", MONTHLY, 60, days=days, pace=_pace(0.5)), pricing=pricing
         )[0]
 
-    assert priority(0) == priority(0.001) == priority(1)
+    assert priority(0) == priority(0.75) == priority(1)
+    assert priority(1) < priority(0.5) < priority(0.25) < priority(0.125) < priority(0.001)
+    assert priority(0.001) <= 1.75 * priority(1)
     assert priority(1) > priority(7) > priority(14) > priority(None)
     assert priority(-1) == priority(None)
 

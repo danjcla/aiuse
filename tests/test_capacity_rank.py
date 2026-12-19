@@ -144,14 +144,15 @@ def test_unknown_window_length_has_no_capacity_and_sits_at_the_band_floor():
 
 
 def test_use_band_orders_by_dollars_not_analyzer_score():
-    # The 5h burn has the louder analyzer score (time bonus), but its whole window
-    # holds $0.29; the weekly one holds $2.76.  Rows sort ascending: best sits last.
+    # The 5h burn has the louder analyzer score and an imminent reset boost,
+    # but its $0.29 window is still worth less than the weekly one's $2.76.
+    # Rows sort ascending: best sits last.
     short = _alert("claude", "short@x.com", "Claude Code 5-hour", FIVE_HOUR, 100.0, score=150.0, days=0.1)
     weekly = _alert("claude", "weekly@x.com", "Claude Code weekly", WEEKLY, 40.0, score=60.0, days=2.0)
     rows = _rows([weekly, short], CLAUDE_PLANS)
     assert [r.account_full for r in rows] == ["short@x.com", "weekly@x.com"]
     assert [r.band for r in rows] == [_BAND_USE, _BAND_USE]
-    assert [r.queue_score for r in rows] == [84, 88]
+    assert [r.queue_score for r in rows] == [85, 88]
 
 
 def test_a_percent_of_a_bigger_plan_is_worth_more_in_use_and_mid():

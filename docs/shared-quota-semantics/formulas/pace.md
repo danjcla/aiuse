@@ -43,7 +43,11 @@ learned_rate_per_day + sample count.
 4. `burn` — `projected_waste >= waste_alert_fraction`
 5. `on_pace` — otherwise
 
-Default parameters: see `policy/pace_defaults.yaml`.
+Default parameters: see `policy/pace_defaults.yaml`. For a live reset within
+18 hours, when at least 5% remains and the projected unused value meets the
+minimum dollar threshold, divide `waste_alert_fraction` by
+`1 + 12 × (1 − hours_left / 18)²`. This adjustment uses the unweighted projected
+unused dollars and preserves the earlier conserve check.
 
 ## Overage / soft ceiling (O1)
 
@@ -76,7 +80,7 @@ Default parameters: see `policy/pace_defaults.yaml`.
     imminent reset with real waste outranks a big window with days left. A row with no
     `projected_waste_fraction` (no reset time or duration, P3/W1; an alert that carries no pace) ranks by its
     capacity instead, the most it could lose. A window with no alert is paced the same way (P1–P7, no
-    learned rate). The divisor has a one-day floor; unknown or already-passed deadlines use 30 days.
+    learned rate). The divisor has a one-day floor. For a live reset within 18 hours, multiply by `1 + 0.75 × (1 − hours_left / 18)²`. Unknown or already-passed deadlines use 30 days.
     Capacity fallbacks receive the same deadline weighting. `slow` capacity ranking is unchanged.
 - **B2:** Never promote prepaid into `use`/`slow` from remaining% alone.
 
