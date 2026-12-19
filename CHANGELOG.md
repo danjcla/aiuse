@@ -12,6 +12,32 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+## [5.11.3] - 2026-12-19
+
+### Changed
+
+- The two OpenAI API wallet rows are named for what they measure and shown as
+  a pair: SCOPE `api-credits` is now `api-balance` and `org-payg` is
+  `api-spend`. With one of each, the balance row sits under POOL `openai-api`
+  right below the spend row, and each tail says `same funds as` the other. The
+  spend row's ACCT is `—` instead of the collector name CodexBar. Display only
+  ([#98](https://github.com/frdminc/aiuse/pull/98)).
+- The Codex API-credit balance on a ChatGPT Pro or Business plan reads
+  `monthly grant, date unset` instead of `prepaid (no reset)`, and the codex
+  row's reset count reads `N limit resets` instead of `N reset credits`
+  ([#97](https://github.com/frdminc/aiuse/pull/97)).
+
+### Fixed
+
+- The sampler puts a provider on its burst tier as soon as a window of 5 hours
+  or less opens, before usage moves, so a short window spent within minutes
+  is still sampled (2026-12-19: ClinePass went from 0% to its 5-hour cap
+  between two idle samples). A full sample that skips a provider for cadence
+  keeps its newest reading in `latest.json` (`carried_forward`, with its own
+  `collected_at`) instead of dropping the pool from `--available`. Carried rows
+  never enter the history files
+  ([#96](https://github.com/frdminc/aiuse/pull/96)).
+
 ## [5.11.2] - 2026-12-19
 
 ### Added
@@ -1027,6 +1053,7 @@ monthly_spend_limit = 100`). Anchors the spend meter in the `MONTH` column
 - Stale-window hygiene: reset-passed cached windows are dropped, old cswap
   hydration expires, and `watch` survives a `brew upgrade`.
 
+[5.11.3]: https://github.com/frdminc/aiuse/compare/v5.11.2...v5.11.3
 [5.11.2]: https://github.com/frdminc/aiuse/compare/v5.11.1...v5.11.2
 [5.1.3]: https://github.com/djbclark/aiuse/compare/v5.1.2...v5.1.3
 [5.9.1]: https://github.com/djbclark/aiuse/compare/v5.9.0...v5.9.1
