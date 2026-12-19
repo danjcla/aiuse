@@ -615,13 +615,25 @@ SINGLE_PROVIDER_COLLECTORS: dict[str, str] = {
 }
 
 
+# Run-time key a burst sample sets on its config copy (never read from a file):
+# the canonical providers that sample collects. It takes precedence over
+# ``collectors.codexbar.providers``, which then only narrows what CodexBar
+# fetches. Without it, a CodexBar-only list such as ``claudeplatform`` would
+# drop a hot provider served by another collector (2026-12-19: opencode-go).
+SAMPLE_SCOPE_KEY = "sample_scope_providers"
+
+
 def requested_providers(config: dict[str, Any] | None) -> frozenset[str] | None:
     """Explicit provider allow-list from ``collectors.codexbar.providers`` or CLI ``--providers``.
 
     Returns ``None`` when the default enabled-provider discovery should run
     (all configured collectors). A non-empty set limits collection to those
-    canonical provider ids.
+    canonical provider ids. A burst sample's own scope (``SAMPLE_SCOPE_KEY``)
+    wins over the CodexBar list.
     """
+    scope = (config or {}).get(SAMPLE_SCOPE_KEY)
+    if isinstance(scope, (list, tuple, set, frozenset)) and scope:
+        return frozenset(canonical_provider(str(p).strip().lower()) for p in scope if str(p).strip())
     collectors = (config or {}).get("collectors")
     if not isinstance(collectors, dict):
         return None
