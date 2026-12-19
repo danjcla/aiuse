@@ -168,6 +168,13 @@ def overall_pace_early(windows: list[QuotaWindow], now: datetime) -> bool:
     return early
 
 
+def reset_pressure(days_until_reset: float | None) -> float:
+    """Quadratic urgency over the last 18 hours of a live quota window."""
+    if days_until_reset is None or not 0.0 < days_until_reset < 0.75:
+        return 0.0
+    return (1.0 - days_until_reset / 0.75) ** 2
+
+
 def classify_pace(
     pace: PaceProfile,
     *,

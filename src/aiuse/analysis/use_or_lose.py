@@ -27,6 +27,7 @@ from aiuse.analysis.pace import (
     governing_partition,
     is_cursor_on_demand_window,
     partition_independent_pools,
+    reset_pressure,
 )
 from aiuse.config import plan_monthly_price
 from aiuse.models import (
@@ -428,30 +429,11 @@ def analyze_use_or_lose(
                 if shared_allotment and id(window) in children_by_gov_id:
                     pace.governing = True
                 pace.has_overage = _account_has_overage(account, provider_key, analysis_cfg)
-                verdict = classify_pace(
-                    pace,
-                    resets_at=window.resets_at,
-                    waste_alert_fraction=float(pace_cfg.get("waste_alert_fraction", 0.30)),
-                    min_elapsed_fraction=float(pace_cfg.get("min_elapsed_fraction", 0.15)),
-                    conserve_min_lead_hours=float(pace_cfg.get("conserve_min_lead_hours", 4.0)),
-                    has_learned_rate=learned_n > 0,
-                )
-                is_short = days is not None and days <= 1.0
-                is_prioritized = priority_weight > 0
-                if verdict == "on_pace" and (is_short or is_prioritized):
-                    if pace.projected_waste_fraction is not None and pace.projected_waste_fraction >= float(
-                        pace_cfg.get("waste_alert_fraction", 0.30)
-                    ):
-                        verdict = "burn"
-
-                if verdict in ("on_pace", "unknown"):
-                    continue
-                if days is not None and days > max_days and verdict != "conserve":
-                    continue
-
-                v_cycle = 0.0
+                waste_alert_fraction = float(pace_cfg.get("waste_alert_fraction", 0.30))
+                pressure = reset_pressure(days)
+                refill_usd = 0.0
                 if monthly_price and window.window_minutes:
-                    v_cycle = _compute_value_at_risk(
+                    refill_usd = _compute_value_at_risk(
                         remaining=100.0,
                         window_minutes=window.window_minutes,
                         monthly_price=float(monthly_price),
@@ -459,7 +441,40 @@ def analyze_use_or_lose(
                         value_multiplier=window_value_mult,
                     )
                 if pace.projected_waste_fraction is not None:
-                    pace.projected_waste_usd = round((pace.projected_waste_fraction or 0.0) * v_cycle, 2)
+                    pace.projected_waste_usd = round(pace.projected_waste_fraction * refill_usd, 2)
+                burn_threshold = waste_alert_fraction
+                if (
+                    pressure
+                    and remaining >= 5.0
+                    and pace.projected_waste_usd is not None
+                    and pace.projected_waste_usd > 0.0
+                    and pace.projected_waste_usd >= min_value_usd
+                ):
+                    # A material unused balance can merit a burn recommendation
+                    # late in the cycle even below the usual 30% waste threshold.
+                    burn_threshold /= 1.0 + 12.0 * pressure
+                verdict = classify_pace(
+                    pace,
+                    resets_at=window.resets_at,
+                    waste_alert_fraction=burn_threshold,
+                    min_elapsed_fraction=float(pace_cfg.get("min_elapsed_fraction", 0.15)),
+                    conserve_min_lead_hours=float(pace_cfg.get("conserve_min_lead_hours", 4.0)),
+                    has_learned_rate=learned_n > 0,
+                )
+                is_short = days is not None and days <= 1.0
+                is_prioritized = priority_weight > 0
+                if (
+                    verdict == "on_pace"
+                    and (is_short or is_prioritized)
+                    and pace.projected_waste_fraction is not None
+                    and pace.projected_waste_fraction >= waste_alert_fraction
+                ):
+                    verdict = "burn"
+
+                if verdict in ("on_pace", "unknown"):
+                    continue
+                if days is not None and days > max_days and verdict != "conserve":
+                    continue
 
                 if verdict == "burn":
                     is_short = days is not None and days <= 1.0
