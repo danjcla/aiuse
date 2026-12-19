@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -138,10 +139,17 @@ def save_snapshot(
     retention_days: int = _DEFAULT_RETENTION_DAYS,
     partial_providers: list[str] | None = None,
     config: Any | None = None,
+    carry_providers: list[str] | None = None,
+    carry_max_age_seconds: float = 14400.0,
 ) -> Path:
     """Persist one collection. ``partial_providers`` marks a burst-tier sample
     of only those providers, which is filed under :func:`partial_sample_dir`
-    and never becomes ``latest.json``."""
+    and never becomes ``latest.json``.
+
+    ``carry_providers`` (a full sample that skipped them for cadence) copies
+    those providers' rows from the current ``latest.json``, each keeping its
+    own ``collected_at`` and marked ``carried_forward``, unless that reading is
+    older than ``carry_max_age_seconds``."""
     partial = partial_providers is not None
     path = partial_sample_dir() if partial else snapshot_dir()
     path.mkdir(parents=True, exist_ok=True)
@@ -179,8 +187,13 @@ def save_snapshot(
     if not partial or "omp" in (partial_providers or []):
         credit_overrides = load_overrides(config)
 
+    raw_snapshot = snapshot.to_dict()
+    if carry_providers and not partial:
+        raw_snapshot["accounts"].extend(
+            _carried_accounts(set(carry_providers), now=snapshot.collected_at, max_age=carry_max_age_seconds)
+        )
     snap_dict = enrich_snapshot(
-        snapshot.to_dict(),
+        raw_snapshot,
         notes=load_active_notes(),
         client_limits=load_client_limits(config),
         check_frozen=True,
@@ -226,12 +239,26 @@ def save_snapshot(
     if partial:
         payload["partial_providers"] = sorted(partial_providers or [])
     text = json.dumps(payload, indent=2, default=str) + "\n"
+    history_text = text
+    if any(isinstance(a, dict) and a.get("carried_forward") for a in snap_dict["accounts"]):
+        # Carried rows go to latest.json only. Every history reader (waste,
+        # late-cycle, frozen meters, burn rates, attribution) dates a row by
+        # its file's collected_at, so a copy in a timestamped file would be a
+        # new reading at a time nothing was measured.
+        measured = [a for a in snap_dict["accounts"] if not (isinstance(a, dict) and a.get("carried_forward"))]
+        history_payload = {
+            **payload,
+            "account_count": len(measured),
+            "accounts": measured,
+            "snapshot": {**payload["snapshot"], "accounts": measured},
+        }
+        history_text = json.dumps(history_payload, indent=2, default=str) + "\n"
 
     tmp_filepath = filepath.with_suffix(".tmp")
     fd = os.open(tmp_filepath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+            handle.write(history_text)
             handle.flush()
             os.fsync(handle.fileno())
         os.rename(tmp_filepath, filepath)
@@ -259,6 +286,58 @@ def save_snapshot(
         pass
 
     return filepath
+
+
+def _carried_accounts(providers: set[str], *, now: datetime, max_age: float) -> list[dict[str, Any]]:
+    """Newest rows of ``providers``, for a full sample that skipped them.
+
+    Starts from the current latest.json and takes any newer burst-tier reading
+    of the same account from the partial samples since then: a 12:12 burst
+    reading of exhaustion must not be replaced by the 12:00 full reading.
+    """
+    previous = _read_snapshot_file(snapshot_dir() / "latest.json")
+    if not previous:
+        return []
+    wanted = {canonical_provider(p) for p in providers}
+    newest: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
+
+    def consider(account: Any, fallback: Any, *, burst: bool) -> None:
+        if not isinstance(account, dict):
+            return
+        provider = canonical_provider(str(account.get("provider") or ""))
+        if provider not in wanted or (burst and (account.get("error") or not account.get("windows"))):
+            return
+        read_at = parse_dt(account.get("collected_at") or fallback)
+        if read_at is None or read_at > now:
+            return
+        # The star on a Go account is a display marker for the active key.
+        key = (provider, str(account.get("account") or "").removeprefix("*").lstrip())
+        if key in newest and newest[key][0] >= read_at:
+            return
+        newest[key] = (read_at, account)
+
+    for account in previous.get("accounts") or []:
+        consider(account, previous.get("collected_at"), burst=False)
+    from aiuse.ledger import load_json_range  # ledger imports this module
+
+    since = parse_dt(previous.get("collected_at"))
+    try:
+        partials = load_json_range(partial_sample_dir(), since, now) if since is not None else []
+    except OSError:
+        partials = []
+    for sample in partials:
+        for account in sample.get("accounts") or []:
+            consider(account, sample.get("collected_at"), burst=True)
+
+    out: list[dict[str, Any]] = []
+    for read_at, account in newest.values():
+        if (now - read_at).total_seconds() > max_age:
+            continue
+        row = copy.deepcopy(account)
+        row["collected_at"] = read_at.isoformat()
+        row["carried_forward"] = True
+        out.append(row)
+    return out
 
 
 def load_recent_snapshots(

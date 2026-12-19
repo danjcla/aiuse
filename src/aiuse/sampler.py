@@ -45,6 +45,15 @@ _MIN_RATE_SECONDS = 60.0
 _BURST_BASELINE_FRACTION = 0.6
 # Readings kept per window for that baseline.
 _HISTORY_SECONDS = 7200.0
+# A window this short that opened since the last reading (it gained a
+# resets_at, or a new cycle began after the old one ran out) means use just
+# started on it. That alone puts the provider on the burst tier: ClinePass t-e
+# went from 0% at its 13:57Z reading, 5 minutes into a fresh 5-hour window, to
+# its cap by about 14:16Z, all between two idle-cadence samples (2026-12-19).
+_OPENED_WINDOW_MAX_MINUTES = 300
+# Reason ``config_excluding_providers`` records for a cadence skip. Not an
+# operator decision: such providers keep their last rows in latest.json.
+CADENCE_SKIP_REASON = "sampler cadence/backoff"
 
 
 def state_path() -> Path:
@@ -227,8 +236,31 @@ def _series(snapshot: Snapshot) -> dict[str, dict[str, Any]]:
                 "source": account.source,
                 "label": window.label,
                 "window_minutes": effective_window_minutes(window.label, window.window_minutes),
+                "resets": window.resets_at.isoformat() if window.resets_at else None,
             }
     return out
+
+
+def _window_opened(prev: Mapping[str, Any], cur: Mapping[str, Any], prev_at: datetime) -> bool:
+    """True when a short window began a new cycle after the previous reading.
+
+    The window's start (``resets_at`` minus its length) must fall after that
+    reading, and the previous reading must have had no ``resets_at`` or one
+    the new window's start has passed. The second test keeps a meter that
+    shows an idle rolling window as "resets 5 hours from now" from counting
+    as opened on every sample.
+    """
+    minutes = cur.get("window_minutes")
+    resets = _parse(cur.get("resets"))
+    if "resets" not in prev or resets is None or not isinstance(minutes, (int, float)):
+        return False  # state written before resets were tracked, or nothing to judge
+    if not 0 < float(minutes) <= _OPENED_WINDOW_MAX_MINUTES:
+        return False
+    start = resets - timedelta(minutes=float(minutes))
+    if start <= prev_at:
+        return False
+    prev_resets = _parse(prev.get("resets"))
+    return prev_resets is None or prev_resets <= start + timedelta(seconds=_SLACK_SECONDS)
 
 
 def advance_state(
@@ -250,6 +282,8 @@ def advance_state(
     The burst rate is measured from a reading at least 0.6 × ``active_interval``
     old, never from the sample just before: see ``_BURST_BASELINE_FRACTION``.
     Rising is fast (one sample); falling takes ``cooldown_samples`` quiet ones.
+    A window of 5 hours or less that opened since the previous reading is hot
+    at once, before it has moved: see ``_window_opened``.
     """
     raw_previous = state.get("last_values")
     previous: dict[str, Any] = raw_previous if isinstance(raw_previous, dict) else {}
@@ -281,6 +315,9 @@ def advance_state(
         ]
         if prev_at is None or not isinstance(prev, dict):
             continue
+        if _window_opened(prev, cur, prev_at):
+            moved.append(f"{cur['provider']} {cur['label']} opened")
+            hot[cur["provider"]] = {"provider": cur["provider"], "source": cur["source"]}
         seconds = (snapshot.collected_at - prev_at).total_seconds()
         delta = cur["used"] - float(prev.get("used") or 0.0)
         if seconds >= _MIN_RATE_SECONDS and delta >= settings["min_move_percent"]:
@@ -370,7 +407,7 @@ def config_excluding_providers(config: dict[str, Any], providers: list[str]) -> 
     disabled_map = dict(disabled) if isinstance(disabled, dict) else {}
     for provider in providers:
         canon = canonical_provider(provider)
-        disabled_map.setdefault(canon, "sampler cadence/backoff")
+        disabled_map.setdefault(canon, CADENCE_SKIP_REASON)
     cfg["disabled_services"] = disabled_map
     return cfg
 
@@ -500,13 +537,32 @@ def run_sample(
     if not snapshot.accounts and snapshot.collector_errors and not partial:
         print(f"sample failed: {'; '.join(snapshot.collector_errors)[:300]}", file=sys.stderr)
         return 1
+    carried: list[str] = []
+    if not partial and decision.skip_providers:
+        # A cadence skip is not an operator decision: drop it from the stored
+        # disabled_services (readers would treat the provider as switched off)
+        # and keep its last rows, which carry their own collected_at, so the
+        # pool stays visible and ages as stale instead of vanishing
+        # (2026-12-19 vps-hub: opencode-go missing from --available for an hour).
+        skipped = {canonical_provider(p) for p in decision.skip_providers}
+        snapshot.disabled_services = {
+            prov: reason
+            for prov, reason in snapshot.disabled_services.items()
+            if not (canonical_provider(prov) in skipped and reason == CADENCE_SKIP_REASON)
+        }
+        carried = sorted(skipped - {canonical_provider(a.provider) for a in snapshot.accounts})
 
     analysis_cfg = config.get("analysis") if isinstance(config.get("analysis"), dict) else {}
     retention = int((analysis_cfg or {}).get("snapshot_retention_days") or 90)
     hot_providers = sorted({h["provider"] for h in decision.hot})
     alerts = [] if partial else analyze_use_or_lose(snapshot, config)
     history.save_snapshot(
-        snapshot, alerts, retention_days=retention, partial_providers=hot_providers if partial else None
+        snapshot,
+        alerts,
+        retention_days=retention,
+        partial_providers=hot_providers if partial else None,
+        carry_providers=carried or None,
+        carry_max_age_seconds=2 * float(settings.get("max_empty_probe_interval", 7200.0)),
     )
     if sample is not None:
         ledger.save_ledger(sample, collected_at=snapshot.collected_at, retention_days=retention)
