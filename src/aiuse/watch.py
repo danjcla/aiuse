@@ -96,18 +96,33 @@ def _overlay_burst_samples(snapshot: Snapshot) -> bool:
     providers and the full snapshot for everything else.
     """
     applied = False
-    for row in load_json_range(partial_sample_dir(), snapshot.collected_at, None):
-        for fresh in _snapshot_from_accounts_dict(row).accounts:
+    now = utcnow()
+    try:
+        rows = load_json_range(partial_sample_dir(), snapshot.collected_at, now)
+    except OSError:
+        return False
+    for row in rows:
+        sample = _snapshot_from_accounts_dict(row)
+        for fresh in sample.accounts:
             if fresh.error or not fresh.windows:
                 continue
             provider = canonical_provider(fresh.provider)
             same = [i for i, a in enumerate(snapshot.accounts) if canonical_provider(a.provider) == provider]
-            exact = [i for i in same if account_key(snapshot.accounts[i].account) == account_key(fresh.account)]
+            # The star on a Go account is a display marker for the active key.
+            name = account_key(fresh.account).removeprefix("*").lstrip()
+            exact = [i for i in same if account_key(snapshot.accounts[i].account).removeprefix("*").lstrip() == name]
             # A provider-scoped reading belongs to the provider's only account.
-            target = exact[0] if exact else same[0] if len(same) == 1 else None
+            target = exact[0] if len(exact) == 1 else None
+            if target is None and len(same) == 1 and provider != "opencode-go":
+                if not name or not account_key(snapshot.accounts[same[0]].account):
+                    target = same[0]
             if target is None:
                 continue
             existing = snapshot.accounts[target]
+            measured_at = fresh.collected_at or sample.collected_at
+            if not (existing.collected_at or snapshot.collected_at) < measured_at <= now:
+                continue
+            fresh.collected_at = measured_at
             fresh.account = fresh.account or existing.account
             if existing.requires_operator_approval:
                 fresh.requires_operator_approval = True
@@ -848,6 +863,33 @@ def run_watch(
     sweep.next_due = float("inf")  # only ever started by the ``a`` key
     sweep_config_held: dict[str, Any] = {"cfg": None}
     show_all_view: dict[str, bool] = {"v": False}
+    burst_snapshot: Snapshot | None = None
+    burst_stamp: int | None = None
+
+    def refresh_burst_readings(current: dict[str, Any]) -> None:
+        nonlocal burst_snapshot, burst_stamp
+        snapshot = runtime.snapshot
+        if snapshot is None or all_providers or show_all_view["v"] or selection_active(current):
+            return
+        analysis = current.get("analysis")
+        if not should_persist_snapshots(analysis if isinstance(analysis, dict) else {}):
+            return
+        # Samples are atomically renamed into the directory. Redraws need only
+        # a stat until the sampler publishes another file or a new frame lands.
+        try:
+            stamp = partial_sample_dir().stat().st_mtime_ns
+        except OSError:
+            return
+        if snapshot is burst_snapshot and stamp == burst_stamp:
+            return
+        burst_snapshot, burst_stamp = snapshot, stamp
+        if _overlay_burst_samples(snapshot):
+            apply_credit_overrides_to_snapshot(snapshot, current)
+            apply_shared_rate_gate_to_snapshot(snapshot, record=False)
+            _apply_operator_gates_to_snapshot(snapshot, current)
+            runtime.alerts = analyze_use_or_lose(snapshot, current)
+            runtime.alerts.extend(maybe_local_runtime_alerts(snapshot, config=current))
+
     # Manual key commands (u/a): never overlapping another collect, one firing
     # per _MANUAL_COOLDOWN_S, "forced" marks a u-triggered regular collect.
     manual: dict[str, Any] = {
@@ -1048,10 +1090,13 @@ def run_watch(
                 # elapses. Otherwise the board keeps the old disable list and
                 # the next refresh can overwrite a newer snapshot with it.
                 if not runtime.collecting:
+                    current = live_config()
                     if config_loader is not None:
-                        fresh_fp = collection_policy_fingerprint(live_config())
+                        fresh_fp = collection_policy_fingerprint(current)
                         if collected_policy["fingerprint"] is not None and fresh_fp != collected_policy["fingerprint"]:
                             runtime.next_due = runtime.now()
+                    if runtime.now() < runtime.next_due:
+                        refresh_burst_readings(current)
                     fresh_sig = overrides_signature()
                     if collected_overrides["sig"] is not None and fresh_sig != collected_overrides["sig"]:
                         runtime.next_due = runtime.now()
