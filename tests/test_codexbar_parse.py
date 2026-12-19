@@ -385,6 +385,34 @@ def test_codex_openai_api_credits_window_exhausted_at_zero():
     assert credits.reset_description == "↓ 0 credits · prepaid (no reset)"
 
 
+def test_codex_api_credits_on_a_pro_plan_refill_monthly_not_no_reset():
+    # ChatGPT Pro's "API subscription benefit" refills at plan renewal
+    # (2026-12-19: a spent $200 Pro grant read as "prepaid (no reset)").
+    acc = _from_row(
+        {
+            "provider": "codex",
+            "source": "oauth",
+            "usage": {"primary": {"usedPercent": 4, "windowMinutes": 10080}, "loginMethod": "Pro"},
+            "credits": {"remaining": 0.0},
+        }
+    )
+    assert _codex_credits_window(acc).reset_description == "↓ 0 credits · monthly grant, date unset"
+
+
+def test_codex_limit_reset_count_is_not_called_credits():
+    acc = _from_row(
+        {
+            "provider": "codex",
+            "source": "oauth",
+            "usage": {
+                "primary": {"usedPercent": 4, "windowMinutes": 10080},
+                "codexResetCredits": {"availableCount": 1},
+            },
+        }
+    )
+    assert "Codex limit resets: 1 available." in acc.notes
+
+
 def test_codex_openai_api_credits_window_exhausted_when_negative():
     acc = _from_row(
         {

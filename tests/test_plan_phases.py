@@ -150,7 +150,7 @@ def test_codexbar_parses_reset_credits_confidence_and_zai_rate():
         }
     )
     assert any("Data confidence: exact." in n for n in codex.notes)
-    assert any("Codex reset credits: 3 available." in n for n in codex.notes)
+    assert any("Codex limit resets: 3 available." in n for n in codex.notes)
 
     zai = _from_row(
         {
