@@ -1378,6 +1378,16 @@ def _run_available(args: argparse.Namespace) -> int:
 
     recorded_version = snap_dict.get("aiuse_version")
     collected_by = recorded_version if isinstance(recorded_version, str) and recorded_version else None
+    # latest.json is a full sample; during a burst the sampler reads the
+    # burning providers every few minutes into partial samples that never
+    # replace it. Route on those newer readings, as an open watch board does
+    # (2026-12-19: an 11-minute-old 47% reading routed opencode-go/dclark
+    # minutes before its 5-hour window ran out).
+    burst_overlay: list[str] = []
+    if source == "cache":
+        from aiuse.watch import overlay_burst_samples_dict
+
+        burst_overlay = overlay_burst_samples_dict(snap_dict)
 
     # A shared cache can contain every provider, even for a restricted request.
     # Filter before enrichment so unrelated subscription capacity cannot enter
@@ -1432,6 +1442,7 @@ def _run_available(args: argparse.Namespace) -> int:
                     "contract_command": "aiuse schema",
                     "generated_at": utcnow().isoformat(),
                     "source": source,
+                    "burst_overlay": burst_overlay,
                     **fresh,
                     "available": pools,
                     "excluded": excluded,

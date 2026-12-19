@@ -131,6 +131,33 @@ def _overlay_burst_samples(snapshot: Snapshot) -> bool:
     return applied
 
 
+def overlay_burst_samples_dict(snap: dict[str, Any]) -> list[str]:
+    """``_overlay_burst_samples`` for a stored snapshot dict (``aiuse --available``).
+
+    Only the replaced account rows change; every other key of ``snap`` and every
+    untouched row is kept as stored. Returns the providers that took a newer
+    burst reading, so the caller can say the view is not ``latest.json`` alone.
+    """
+    rows = snap.get("accounts")
+    if not isinstance(rows, list):
+        return []
+    positions = [i for i, row in enumerate(rows) if isinstance(row, dict)]
+    snapshot = _snapshot_from_accounts_dict(snap)
+    if len(snapshot.accounts) != len(positions):
+        return []
+    before = list(snapshot.accounts)
+    if not _overlay_burst_samples(snapshot):
+        return []
+    providers: list[str] = []
+    for index, account in enumerate(snapshot.accounts):
+        if account is before[index]:
+            continue
+        rows[positions[index]] = account.to_dict()
+        if account.provider not in providers:
+            providers.append(account.provider)
+    return providers
+
+
 def _apply_operator_gates_to_snapshot(snapshot: Snapshot, config: dict[str, Any]) -> bool:
     """Apply current config operator gates onto a loaded/overlaid snapshot without clearing recorded gates."""
     applied = False

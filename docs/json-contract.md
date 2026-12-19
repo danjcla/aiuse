@@ -132,6 +132,31 @@ A key like `"cursor:third_party" = true` in `[operator_gated]` applies the
 existing `requires_operator_approval` and `ai_notice` fields to that routing
 family. Provider-wide gate settings still apply to every pool on that provider.
 
+### Additive (2026-12-19, read-time readings, schema stays 1.10)
+
+`aiuse --available` from the cache read only `latest.json`, a full sample up to
+the full-sample interval old, while the sampler's burst tier re-reads burning
+providers every few minutes into partial samples. On 2026-12-19 a 47% reading
+of a 5-hour OpenCode Go window, 11 minutes old, was routed as +33 above floor
+and the provider refused the next request about 5 minutes later.
+
+- `burst_overlay` (top level, `--available --json`): providers whose rows come
+  from a burst partial sample newer than `latest.json`, as an open `aiuse
+watch` board already shows them; `[]` otherwise. The row's `collected_at` is
+  the burst reading's time. `latest.json` is not rewritten.
+- `projected_remaining_percent`, `projected_exhausted_at` (windows of 5 hours or
+  less): the window's average burn so far carried from `collected_at` to read
+  time. Absent for a reading under 2 minutes old, the first 5% of a window, an
+  idle, exhausted or since-reset window.
+- `projected_headroom_percent`, `projected_headroom_above_floor_percent`,
+  `projected_exhausted_at` (routing entries, when any window has a
+  projection). `headroom_percent` and `headroom_above_floor_percent` stay the
+  measurement.
+- A window whose projection is under 5% counts as depleted: the pool is not
+  `usable_now`, and `unavailable[].reason` is the new value `projected_empty`
+  when the projection alone depletes it (`available_at` is that window's reset).
+  `aiuse --available --live` re-measures.
+
 ## What's new in schema 1.9
 
 Schema 1.9 is additive in shape; one account-level value changes meaning because it
@@ -1007,7 +1032,8 @@ last. `available`, `excluded`, `fresh` and `stale_pools` are unchanged.
   `available`.
 - `pool_id`: canonical `<vendor>:<pool_family>` id; omitted when the entry has none.
 - `reason`: why the pool is out, the first that holds of `rate_gated`,
-  `exhausted`, `near_empty`, `no_reading` (below).
+  `exhausted`, `projected_empty` (every depleted window is under 5% only by its
+  read-time projection, 2026-12-19), `near_empty`, `no_reading` (below).
 - `binding_window` (string | null): label of the window that decides when the
   pool is usable again. Not the same as `binding_window` on `available[]` entries and
   `accounts[]`, which is the window with the LEAST headroom (an exhausted monthly
