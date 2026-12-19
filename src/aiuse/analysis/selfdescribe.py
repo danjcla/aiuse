@@ -44,6 +44,7 @@ from aiuse.analysis.pool_keys import (
     window_matches_rule,
 )
 from aiuse.models import (
+    COPILOT_COMPLETIONS_WINDOW_ID,
     OPERATOR_APPROVAL_NOTICE,
     PROVIDER_VENDORS,
     REUSED_QUERY_NOTE_MARKER,
@@ -136,7 +137,7 @@ SEMANTICS: dict[str, Any] = {
     "available_at": "when the whole pool is usable again: the LATEST resets_at among its depleted windows (exhausted, or under 5% left), because every one must reset first (before schema 1.8 this was the earliest, which named a reset after which the pool was still out); null when nothing is depleted, or when any depleted window has no reset time (the return time is then unknown, so no other window's reset is named; binding_window on an unavailable item is that window; on an unavailable item `recovery` says whether null means a prepaid balance that never resets by itself (top_up) or a reset time nobody knows (unknown)); for omp, the later of the shared Claude window's reset (rate_gated_by) and its own depleted windows",
     "pool_family": "routing family, not necessarily independent quota: antigravity gemini (every Gemini model that has no window of its own), gemini_argon (Gemini 4 Argon, only on plans that report an Argon-own weekly window; schema 1.5) and claude_gpt are independent; Claude default is shared quota and fable is a model sublimit within it",
     "model_pool_family": "antigravity model id -> pool_family, for dispatchers (aiuse.quota_refusals.pool_family_for_acp_model; schema 1.5, derived from the reported windows since 1.8): claude-* / gpt-* -> claude_gpt; gemini-4-argon* -> gemini_argon only when the account reports an Argon-own window (Google AI Pro did: 'Gemini 4 Argon weekly'); every other gemini-* -> gemini, and so is Argon on an account with no Argon window (Google AI Ultra: Carbon, Neon, Hydrogen and Argon share the one Gemini pool). Read the families an account actually has from its routing entries' pool_family. Without an account's families the function returns the nominal gemini_argon. A recorded Argon refusal or ACP turn is folded into gemini only on positive evidence the account has no Argon window (3+ consecutive readings over 6+ hours, none with one; a hidden or unreadable window is never evidence), judged per account",
-    "quota_scope": "shared or model_sublimit; a model_sublimit is not additional quota and cannot exhaust the whole account",
+    "quota_scope": "shared, model_sublimit or informational; a model_sublimit cannot exhaust the whole account; an informational window is shown in reports and does not participate in routing",
     "shared_pool_family": "parent routing family whose windows also constrain this model sublimit",
     "max_share_of_parent_percent": "model cap as a share of the shared weekly budget; Fable <=50%, not an extra 50%",
     "model_sublimits": "on a Claude shared (default) entry: one item per model cap the account reports, whatever its state {pool_family, label, state, usable_now, reason (only when usable_now is false: cap exhausted | reading frozen | no reading | not usable), headroom_percent, available_at (that cap's own reset), max_share_of_parent_percent}. --available lists only usable pools, so an exhausted cap (Fable at 0% left) has no entry of its own; this field is where it shows. usable_now false, whatever the state: do not route that model until its available_at; the other Claude models are unaffected. Omitted when the account reports no model cap (older or partial data)",
@@ -429,6 +430,8 @@ def enrich_window(window: dict[str, Any], *, provider: str) -> dict[str, Any]:
             if model.casefold() == "fable":
                 window["max_share_of_parent_percent"] = 50.0
     wid = str(window.get("window_id") or "").strip().casefold()
+    if provider == "copilot" and wid == COPILOT_COMPLETIONS_WINDOW_ID:
+        window["quota_scope"] = "informational"
     if provider == "antigravity" and window.get("label"):
         from aiuse.analysis.pace import canonical_gemini_label
 
@@ -635,7 +638,9 @@ def enrich_account(
         project_window(window, read_at=read_at, now=now)
 
     applicable = [
-        w for w in windows if w.get("quota_scope") != "model_sublimit" and w.get("pool_family") != "on_demand"
+        w
+        for w in windows
+        if w.get("quota_scope") not in {"model_sublimit", "informational"} and w.get("pool_family") != "on_demand"
     ]
     # A prepaid balance (codex's "OpenAI API credits", pool_family openai_api) is its
     # own routing pool: a spent balance must not make the account's headline read
@@ -1235,6 +1240,7 @@ def enrich_snapshot(
                 str(account.get("provider") or ""),
                 account.get("account"),
                 now=now,
+                reported_plan=account.get("plan"),
             )
             if price is not None:
                 account["monthly_price"] = price
@@ -1299,7 +1305,10 @@ def enrich_snapshot(
             window["pace_ratio"] = window_pace_ratio(quota, pace_now)
             window["pace_early"] = early
         headline_windows = [
-            w for w in quota_windows if not cursor_breakdown_window(w, provider=str(account.get("provider") or ""))
+            w
+            for w in quota_windows
+            if w.window_id != COPILOT_COMPLETIONS_WINDOW_ID
+            and not cursor_breakdown_window(w, provider=str(account.get("provider") or ""))
         ]
         ovr_pct, ovr_early = overall_pace(headline_windows, pace_now)
         account["overall_pace_percent"] = ovr_pct
@@ -1588,7 +1597,7 @@ def pool_entries(
         hints: dict[str, str] = {}
         first_entry = len(pools)
         for window in account.get("windows") or []:
-            if not isinstance(window, dict):
+            if not isinstance(window, dict) or window.get("quota_scope") == "informational":
                 continue
             family = str(window.get("pool_family") or "default")
             by_family.setdefault(family, []).append(window)

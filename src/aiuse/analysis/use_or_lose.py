@@ -30,6 +30,7 @@ from aiuse.analysis.pace import (
 )
 from aiuse.config import plan_monthly_price
 from aiuse.models import (
+    COPILOT_COMPLETIONS_WINDOW_ID,
     OPERATOR_APPROVAL_NOTICE,
     WINDOW_5H_MAX_MINUTES,
     AccountUsage,
@@ -316,7 +317,7 @@ def analyze_use_or_lose(
                 )
             continue
 
-        plan_meta = _plan_meta(account.provider, plans, account.account)
+        plan_meta = _plan_meta(account.provider, plans, account.account, reported_plan=account.plan)
         monthly_price = plan_meta.get("monthly_price")
         provider_key = provider_config_key(account.provider)
 
@@ -335,9 +336,10 @@ def analyze_use_or_lose(
         scorable_ids: set[int] = set()
         # Governing window id → suppressed children of that same pool.
         children_by_gov_id: dict[int, list[QuotaWindow]] = {}
+        scoring_windows = [window for window in account.windows if window.window_id != COPILOT_COMPLETIONS_WINDOW_ID]
         if shared_allotment:
             any_governing = False
-            for pool in partition_independent_pools(account.windows, provider=account.provider):
+            for pool in partition_independent_pools(scoring_windows, provider=account.provider):
                 governing_window, child_windows = governing_partition(pool)
                 if governing_window is None:
                     # No usable remaining() in this pool — score its windows
@@ -352,7 +354,7 @@ def analyze_use_or_lose(
             if not any_governing and not scorable_ids:
                 shared_allotment = False
 
-        for window in account.windows:
+        for window in scoring_windows:
             if claude_model_scope(window.label) is not None:
                 continue  # model caps cannot be burned as additional account quota
             if cursor_breakdown_window(window, provider=account.provider):
@@ -832,7 +834,9 @@ def _looks_monthly(label: str) -> bool:
     return "month" in low or "billing" in low
 
 
-def _plan_meta(provider: str, plans: dict[str, Any], account: str | None = None) -> dict[str, Any]:
+def _plan_meta(
+    provider: str, plans: dict[str, Any], account: str | None = None, *, reported_plan: str | None = None
+) -> dict[str, Any]:
     """Plan metadata for a provider, with ``monthly_price`` resolved for one account.
 
     ``plan_monthly_price`` owns the resolution order: a per-account
@@ -846,7 +850,7 @@ def _plan_meta(provider: str, plans: dict[str, Any], account: str | None = None)
     meta = plans.get(lookup) or plans.get(provider) or {}
     if not isinstance(meta, dict):
         return {}
-    price = plan_monthly_price(plans, provider, account)
+    price = plan_monthly_price(plans, provider, account, reported_plan=reported_plan)
     return meta if price is None else {**meta, "monthly_price": price}
 
 

@@ -401,7 +401,9 @@ def apply_frozen_measurements(
         applicable = [
             w
             for w in (account.get("windows") or [])
-            if isinstance(w, dict) and w.get("quota_scope") != "model_sublimit" and w.get("pool_family") != "on_demand"
+            if isinstance(w, dict)
+            and w.get("quota_scope") not in {"model_sublimit", "informational"}
+            and w.get("pool_family") != "on_demand"
         ]
         if any(w.get("measurement_frozen") for w in applicable):
             account["usable_now"] = False

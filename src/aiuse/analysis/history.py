@@ -14,6 +14,8 @@ from typing import Any
 
 from aiuse.analysis.pace import independent_pool_key
 from aiuse.models import (
+    COPILOT_COMPLETIONS_WINDOW_ID,
+    COPILOT_FREE_CHAT_WINDOW_ID,
     QuotaWindow,
     Snapshot,
     canonical_provider,
@@ -395,6 +397,8 @@ def window_series_key(
     model = claude_model_scope(label) if canonical_provider(provider) == "claude" else None
     if model is not None:
         pool = f"model_{model.casefold().replace(' ', '_')}"
+    if window_id in (COPILOT_FREE_CHAT_WINDOW_ID, COPILOT_COMPLETIONS_WINDOW_ID):
+        pool = window_id
     duration = _duration_key(window_minutes) or "?"
     return f"{canonical_provider(provider)}:{pool}:{duration}"
 
