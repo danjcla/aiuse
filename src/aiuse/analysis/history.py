@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -138,10 +139,17 @@ def save_snapshot(
     retention_days: int = _DEFAULT_RETENTION_DAYS,
     partial_providers: list[str] | None = None,
     config: Any | None = None,
+    carry_providers: list[str] | None = None,
+    carry_max_age_seconds: float = 14400.0,
 ) -> Path:
     """Persist one collection. ``partial_providers`` marks a burst-tier sample
     of only those providers, which is filed under :func:`partial_sample_dir`
-    and never becomes ``latest.json``."""
+    and never becomes ``latest.json``.
+
+    ``carry_providers`` (a full sample that skipped them for cadence) copies
+    those providers' rows from the current ``latest.json``, each keeping its
+    own ``collected_at`` and marked ``carried_forward``, unless that reading is
+    older than ``carry_max_age_seconds``."""
     partial = partial_providers is not None
     path = partial_sample_dir() if partial else snapshot_dir()
     path.mkdir(parents=True, exist_ok=True)
@@ -179,8 +187,13 @@ def save_snapshot(
     if not partial or "omp" in (partial_providers or []):
         credit_overrides = load_overrides(config)
 
+    raw_snapshot = snapshot.to_dict()
+    if carry_providers and not partial:
+        raw_snapshot["accounts"].extend(
+            _carried_accounts(set(carry_providers), now=snapshot.collected_at, max_age=carry_max_age_seconds)
+        )
     snap_dict = enrich_snapshot(
-        snapshot.to_dict(),
+        raw_snapshot,
         notes=load_active_notes(),
         client_limits=load_client_limits(config),
         check_frozen=True,
@@ -259,6 +272,27 @@ def save_snapshot(
         pass
 
     return filepath
+
+
+def _carried_accounts(providers: set[str], *, now: datetime, max_age: float) -> list[dict[str, Any]]:
+    """Rows of ``providers`` from the current latest.json, for a full sample that skipped them."""
+    previous = _read_snapshot_file(snapshot_dir() / "latest.json")
+    if not previous:
+        return []
+    wanted = {canonical_provider(p) for p in providers}
+    fallback = previous.get("collected_at")
+    out: list[dict[str, Any]] = []
+    for account in previous.get("accounts") or []:
+        if not isinstance(account, dict) or canonical_provider(str(account.get("provider") or "")) not in wanted:
+            continue
+        read_at = parse_dt(account.get("collected_at") or fallback)
+        if read_at is None or (now - read_at).total_seconds() > max_age:
+            continue
+        row = copy.deepcopy(account)
+        row["collected_at"] = read_at.isoformat()
+        row["carried_forward"] = True
+        out.append(row)
+    return out
 
 
 def load_recent_snapshots(

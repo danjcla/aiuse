@@ -132,6 +132,21 @@ A key like `"cursor:third_party" = true` in `[operator_gated]` applies the
 existing `requires_operator_approval` and `ai_notice` fields to that routing
 family. Provider-wide gate settings still apply to every pool on that provider.
 
+### Additive (2026-12-19, sampler cadence skips, schema stays 1.10)
+
+- `accounts[].carried_forward` (cache files): a full sample that skipped a
+  provider for sampler cadence/backoff copies that provider's rows from the
+  previous `latest.json` instead of dropping them, keeping each row's own
+  `collected_at`, so `age_seconds` and `fresh`/`stale` judge it. Rows older
+  than twice `sampling.max_empty_probe_interval` are not carried. A cadence
+  skip is no longer recorded under `disabled_services`, which means operator
+  disabled. Before this, such a provider vanished from `--available` until its
+  next full sample (2026-12-19, opencode-go on vps-hub for about an hour).
+- The sampler puts a provider on the burst tier as soon as a window of 5 hours
+  or less opens (gains a `resets_at`, or starts a new cycle after the last one
+  ran out), before it has moved. The status line says `<provider> <window>
+opened`.
+
 ### Additive (2026-12-19, read-time readings, schema stays 1.10)
 
 `aiuse --available` from the cache read only `latest.json`, a full sample up to
