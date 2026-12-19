@@ -109,13 +109,20 @@ def test_paid_plan_keeps_its_existing_sources(monkeypatch):
     assert _collect(monkeypatch, {"premium_interactions": {"percent_remaining": 70}}, sku="paid") == []
 
 
-def test_missing_or_signed_out_cli_stays_quiet(monkeypatch):
+@pytest.mark.parametrize(
+    "message",
+    [
+        "To get started with GitHub CLI, please run: gh auth login",
+        "To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable.",
+    ],
+)
+def test_missing_or_signed_out_cli_stays_quiet(monkeypatch, message):
     monkeypatch.setattr(copilot, "which", lambda _: None)
     assert copilot.collect_copilot() == []
     monkeypatch.setattr(copilot, "which", lambda _: "gh")
 
     def unauthenticated(*_args, **_kwargs):
-        raise CollectorError("To get started with GitHub CLI, please run: gh auth login")
+        raise CollectorError(message)
 
     monkeypatch.setattr(copilot, "run_json", unauthenticated)
     assert copilot.collect_copilot() == []

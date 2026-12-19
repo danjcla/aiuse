@@ -27,7 +27,7 @@ def collect_copilot(*, timeout: float = 15.0) -> list[AccountUsage]:
     try:
         payload = run_json([gh, "api", "--hostname", "github.com", _ENDPOINT], timeout=timeout)
     except CollectorError as exc:
-        if "gh auth login" in str(exc):
+        if any(instruction in str(exc) for instruction in ("gh auth login", "set the GH_TOKEN environment variable")):
             return []
         raise
     if not isinstance(payload, dict):
