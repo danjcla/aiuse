@@ -1063,3 +1063,155 @@ def test_run_set_credits_handles_oserror_keyboard_interrupt_and_sanitizes_note(c
 
     monkeypatch.setattr(co_mod, "save_override", _boom_kb)
     assert run_set_credits(["omp", "--remaining", "10", "--total", "200"]) == 130
+
+
+def test_load_file_rejects_float_exponent_overflow(tmp_path, capsys):
+    from aiuse.credits_override import OVERRIDE_SOURCE, _load_file
+
+    entry = json.dumps(_override()["omp"])
+    sibling_overflow = tmp_path / "sibling-overflow.json"
+    sibling_overflow.write_text(f'{{"omp": {entry}, "pi": {{"extra": 1e999}}}}', encoding="utf-8")
+    assert _load_file(sibling_overflow, OVERRIDE_SOURCE) == {}
+    err = capsys.readouterr().err
+    assert "non-finite JSON constant in file" in err and "finite" in err
+
+    neg_overflow = tmp_path / "neg-overflow.json"
+    neg_overflow.write_text(f'{{"omp": {entry}, "pi": {{"extra": -1e999}}}}', encoding="utf-8")
+    assert _load_file(neg_overflow, OVERRIDE_SOURCE) == {}
+    assert "non-finite JSON constant in file" in capsys.readouterr().err
+
+    extra_overflow = tmp_path / "extra-overflow.json"
+    omp_with_extra = {**_override()["omp"]}
+    extra_text = json.dumps(omp_with_extra)[:-1] + ', "extra": 1e999}'
+    extra_overflow.write_text(f'{{"omp": {extra_text}}}', encoding="utf-8")
+    assert _load_file(extra_overflow, OVERRIDE_SOURCE) == {}
+    assert "non-finite JSON constant in file" in capsys.readouterr().err
+
+
+def test_save_credit_entry_strictly_rejects_corrupt_existing_state(tmp_path, monkeypatch):
+    from aiuse.credits_override import OVERRIDE_SOURCE, _load_file, save_credit_entry
+
+    target = tmp_path / "credit-overrides.json"
+    omp_newer = dict(_override()["omp"], remaining_usd=50.0, observed_at=NOW.isoformat())
+    omp_older = dict(_override()["omp"], remaining_usd=99.0, observed_at=(NOW - timedelta(days=1)).isoformat())
+    pi_valid = {
+        "remaining_usd": 20.0,
+        "total_usd": 100.0,
+        "observed_at": NOW.isoformat(),
+    }
+    pi_text = json.dumps(pi_valid)
+    omp_newer_text = json.dumps(omp_newer)
+
+    # Duplicate-key sibling `pi` must fail closed and prevent older `omp` overwrite.
+    dup_pi = f'{{"omp": {omp_newer_text}, "pi": {pi_text}, "pi": {pi_text}}}'
+    target.write_text(dup_pi, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        save_credit_entry(target, "omp", omp_older, OVERRIDE_SOURCE)
+    assert target.read_text(encoding="utf-8") == dup_pi
+
+    # Duplicate-key `omp` must also fail closed without wiping sibling `pi`.
+    dup_omp = f'{{"omp": {omp_newer_text}, "omp": {omp_newer_text}, "pi": {pi_text}}}'
+    target.write_text(dup_omp, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        save_credit_entry(target, "omp", omp_older, OVERRIDE_SOURCE)
+    assert target.read_text(encoding="utf-8") == dup_omp
+
+    # Non-finite constant in sibling `pi` must fail closed.
+    nan_pi = f'{{"omp": {omp_newer_text}, "pi": {{"extra": NaN}}}}'
+    target.write_text(nan_pi, encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite JSON"):
+        save_credit_entry(target, "omp", omp_older, OVERRIDE_SOURCE)
+    assert target.read_text(encoding="utf-8") == nan_pi
+
+    # Exponent overflow float in sibling `pi` must fail closed.
+    overflow_pi = f'{{"omp": {omp_newer_text}, "pi": {{"extra": 1e999}}}}'
+    target.write_text(overflow_pi, encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite JSON"):
+        save_credit_entry(target, "omp", omp_older, OVERRIDE_SOURCE)
+    assert target.read_text(encoding="utf-8") == overflow_pi
+
+    # Invalid UTF-8 bytes must fail closed without overwriting.
+    raw_bad_utf8 = b"\xff\xfe"
+    target.write_bytes(raw_bad_utf8)
+    with pytest.raises(ValueError, match="UnicodeDecodeError"):
+        save_credit_entry(target, "omp", omp_older, OVERRIDE_SOURCE)
+    assert target.read_bytes() == raw_bad_utf8
+    assert _load_file(target, OVERRIDE_SOURCE) == {}
+
+    # Corrupt JSON, non-object JSON, unknown pool key, and invalid sibling entry fail closed.
+    for payload, pattern in (
+        ("{not json", "JSONDecodeError"),
+        ("[]", "not a JSON object"),
+        (f'{{"omp": {omp_newer_text}, "claude": {pi_text}}}', "unknown pool"),
+        (f'{{"omp": {omp_newer_text}, "pi": {{"remaining_usd": "bad"}}}}', "invalid"),
+    ):
+        target.write_text(payload, encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            save_credit_entry(target, "omp", omp_older, OVERRIDE_SOURCE)
+        assert target.read_text(encoding="utf-8") == payload
+
+    # Oversized existing state file fails closed.
+    oversized = '{"omp": {"note": "' + "x" * 70000 + '"}}'
+    target.write_text(oversized, encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeds 64 KiB"):
+        save_credit_entry(target, "omp", omp_older, OVERRIDE_SOURCE)
+    assert target.read_text(encoding="utf-8") == oversized
+
+    # Unreadable existing state file (OSError != FileNotFoundError) fails closed.
+    import os
+
+    target.write_text(f'{{"omp": {omp_newer_text}}}', encoding="utf-8")
+    real_open = os.open
+
+    def _deny_target(path, flags, *args):
+        if str(path) == str(target):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "open", _deny_target)
+    with pytest.raises(ValueError, match="PermissionError"):
+        save_credit_entry(target, "omp", omp_older, OVERRIDE_SOURCE)
+    monkeypatch.undo()
+    assert json.loads(target.read_text(encoding="utf-8"))["omp"]["remaining_usd"] == 50.0
+
+    # Valid sibling record is preserved when updating `omp`, and missing file starts fresh.
+    target.write_text(f'{{"omp": {json.dumps(omp_older)}, "pi": {pi_text}}}', encoding="utf-8")
+    save_credit_entry(target, "omp", omp_newer, OVERRIDE_SOURCE)
+    merged = json.loads(target.read_text(encoding="utf-8"))
+    assert merged["omp"]["remaining_usd"] == 50.0
+    assert merged["pi"]["remaining_usd"] == 20.0
+
+    fresh = tmp_path / "fresh.json"
+    saved = save_credit_entry(fresh, "omp", omp_newer, OVERRIDE_SOURCE)
+    assert saved["remaining_usd"] == 50.0
+
+
+def test_locked_credit_state_uses_o_nonblock_and_refuses_fifo(tmp_path, monkeypatch):
+    import os
+
+    from aiuse.credits_override import OVERRIDE_SOURCE, save_credit_entry
+
+    lock_path = tmp_path / "credit-state.lock"
+    target = tmp_path / "credit-overrides.json"
+    seen_flags: list[int] = []
+    real_open = os.open
+
+    def _spy_open(path, flags, *args):
+        if str(path) == str(lock_path):
+            seen_flags.append(flags)
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "open", _spy_open)
+    os.mkfifo(lock_path)
+    with pytest.raises(ValueError, match="not a regular file"):
+        save_credit_entry(target, "omp", _override()["omp"], OVERRIDE_SOURCE)
+    assert seen_flags and (seen_flags[0] & os.O_NONBLOCK)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("flag", ["--expires", "--granted"])
+@pytest.mark.parametrize("value", ["", "   "])
+def test_set_credits_rejects_explicit_empty_expires_and_granted(flag, value, capsys):
+    assert run_set_credits(["omp", "--remaining", "10", "--total", "100", flag, value]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert load_overrides() == {}

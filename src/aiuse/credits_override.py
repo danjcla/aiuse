@@ -32,6 +32,7 @@ Which reading wins, per account:
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import json
 import math
@@ -100,7 +101,7 @@ class _OversizedFileError(ValueError):
 
 
 class _NonFiniteJSONError(ValueError):
-    """Raised by ``_reject_nonfinite`` when strict JSON parsing sees NaN or Infinity."""
+    """Raised when strict JSON parsing sees NaN, Infinity, or an overflowing float."""
 
 
 def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -114,6 +115,25 @@ def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _reject_nonfinite(token: str) -> Any:
     raise _NonFiniteJSONError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    try:
+        value = float(token)
+    except (ValueError, OverflowError) as exc:
+        raise _NonFiniteJSONError(f"non-finite JSON number: {_sanitize_line(token, max_len=40)!r}") from exc
+    if not math.isfinite(value):
+        raise _NonFiniteJSONError(f"non-finite JSON number: {_sanitize_line(token, max_len=40)!r}")
+    return value
+
+
+def _parse_strict_json(blob: bytes) -> Any:
+    return json.loads(
+        blob.decode("utf-8"),
+        object_pairs_hook=_unique_json_pairs,
+        parse_constant=_reject_nonfinite,
+        parse_float=_parse_finite_float,
+    )
 
 
 def _has_control_chars(text: str) -> bool:
@@ -160,8 +180,8 @@ def _read_bounded_regular(path: Path, max_bytes: int = MAX_FILE_BYTES) -> bytes:
 
 @contextmanager
 def _locked_credit_state(lock_path: Path) -> Iterator[None]:
-    """Acquire an exclusive lock on a regular 0o600 lockfile without following symlinks."""
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC, 0o600)
+    """Acquire an exclusive lock on a regular 0o600 lockfile without following symlinks or blocking."""
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, 0o600)
     fd_owned = True
     locked = False
     try:
@@ -415,11 +435,7 @@ def _load_file(path: Path, source: str) -> dict[str, dict[str, Any]]:
         print(f"aiuse: ignoring unreadable credit overrides ({exc.__class__.__name__})", file=sys.stderr)
         return {}
     try:
-        data = json.loads(
-            blob.decode("utf-8"),
-            object_pairs_hook=_unique_json_pairs,
-            parse_constant=_reject_nonfinite,
-        )
+        data = _parse_strict_json(blob)
     except _NonFiniteJSONError:
         _report_nonfinite_json_entries(blob, source)
         return {}
@@ -444,6 +460,49 @@ def _load_file(path: Path, source: str) -> dict[str, dict[str, Any]]:
                 file=sys.stderr,
             )
             continue
+        entry["source"] = source
+        out[provider] = entry
+    return out
+
+
+def _load_file_strict(path: Path, source: str) -> dict[str, dict[str, Any]]:
+    """Strictly read and validate an existing credit-state file; return ``{}`` only if missing."""
+    try:
+        blob = _read_bounded_regular(path, MAX_FILE_BYTES)
+    except FileNotFoundError:
+        return {}
+    except _OversizedFileError as exc:
+        raise ValueError("existing credit state exceeds 64 KiB; refusing to overwrite") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("refusing to overwrite symlink") from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError("existing credit state is not a regular file") from exc
+        raise ValueError(f"existing credit state is unreadable ({exc.__class__.__name__})") from exc
+    except ValueError as exc:
+        raise ValueError(f"existing credit state is {exc}") from exc
+    try:
+        data = _parse_strict_json(blob)
+    except _NonFiniteJSONError as exc:
+        raise ValueError(f"existing credit state contains {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"existing credit state is unreadable ({exc.__class__.__name__})") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"existing credit state is corrupt ({exc.__class__.__name__})") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"existing credit state is corrupt ({_sanitize_line(exc)})") from exc
+    if not isinstance(data, dict):
+        raise ValueError("existing credit state is not a JSON object")
+    out: dict[str, dict[str, Any]] = {}
+    for provider, raw in data.items():
+        if provider not in CREDIT_PROVIDERS:
+            safe_provider = _sanitize_line(provider, max_len=40)
+            raise ValueError(f"existing credit state contains unknown pool {safe_provider!r}")
+        if isinstance(raw, Mapping):
+            raw = {**raw, "source": source}  # the file decides the source, never its content
+        entry, why = _safe_clean(raw)
+        if entry is None:
+            raise ValueError(f"existing {_sanitize_line(provider)} credit state is invalid: {_sanitize_line(why)}")
         entry["source"] = source
         out[provider] = entry
     return out
@@ -514,18 +573,7 @@ def save_credit_entry(
             current_anchor = load_file_entry(overrides_path(), OVERRIDE_SOURCE, provider)
             if current_anchor != anchor or not _matches_anchor(valid, anchor):
                 raise ValueError("operator anchor changed during refresh; retry")
-        try:
-            existing_st = path.lstat()
-        except FileNotFoundError:
-            existing_st = None
-        if existing_st is not None:
-            if stat.S_ISLNK(existing_st.st_mode):
-                raise ValueError("refusing to overwrite symlink")
-            if not stat.S_ISREG(existing_st.st_mode):
-                raise ValueError("existing credit state is not a regular file")
-            if existing_st.st_size > MAX_FILE_BYTES:
-                raise ValueError("existing credit state exceeds 64 KiB; refusing to overwrite")
-        data = _load_file(path, source)
+        data = _load_file_strict(path, source)
         current = data.get(provider)
         if current is not None:
             if inherit_granted and source == OVERRIDE_SOURCE:
@@ -1174,14 +1222,14 @@ def run_set_credits(argv: list[str]) -> int:
             print(f"error: --total above the supported cap of {MAX_DOLLARS:.0f} dollars", file=sys.stderr)
             return 2
         expires = None
-        if args.expires:
+        if args.expires is not None:
             try:
                 expires = parse_expiry(args.expires)
             except ValueError as exc:
                 print(f"error: {_sanitize_line(exc)}", file=sys.stderr)
                 return 2
         granted = None
-        if args.granted:
+        if args.granted is not None:
             try:
                 granted = parse_expiry(args.granted)
             except ValueError as exc:
