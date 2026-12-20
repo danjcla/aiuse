@@ -343,3 +343,271 @@ def test_cleanup_interrupted_bump_restores_only_version_files(monkeypatch, relea
         subprocess.run(["git", "diff", "--name-only"], cwd=root, check=True, text=True, capture_output=True).stdout
         == "other-dirty.txt\n"
     )
+
+
+def test_run_tests_uses_uv_dev_extra_even_with_runtime_only_venv(monkeypatch, release, tmp_path: Path):
+    venv_python = tmp_path / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("#!/bin/sh\necho 'No module named pytest' >&2\nexit 1\n", encoding="utf-8")
+    venv_python.chmod(0o755)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):  # noqa: ARG001
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(release, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(release, "_run", fake_run)
+
+    release._run_tests(skip_tests=False, dry_run=False)
+
+    assert calls == [["uv", "run", "--extra", "dev", "pytest", "-q"]]
+
+
+def test_cleanup_bump_on_interrupt_restores_only_when_active(monkeypatch, release):
+    cleaned: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        release,
+        "_cleanup_interrupted_bump",
+        lambda reason="", *, snapshot=None: cleaned.append((reason, snapshot)),
+    )
+
+    with pytest.raises(RuntimeError, match="before"):
+        with release._cleanup_bump_on_interrupt(dry_run=True):
+            raise RuntimeError("before")
+    assert cleaned == []
+
+    with pytest.raises(RuntimeError, match="after"):
+        with release._cleanup_bump_on_interrupt(dry_run=True) as state:
+            state["active"] = True
+            raise RuntimeError("after")
+    assert cleaned == [("failed before version commit", None)]
+
+    cleaned.clear()
+    with release._cleanup_bump_on_interrupt(dry_run=True) as state:
+        state["active"] = True
+        state["active"] = False
+    assert cleaned == []
+
+
+def test_main_restores_version_files_on_test_failure_and_allows_retry(monkeypatch, release, tmp_path: Path):
+    root = tmp_path / "repo"
+    (root / "src" / "aiuse").mkdir(parents=True)
+    (root / "docs").mkdir()
+    files = {
+        "pyproject.toml": 'name = "aiuse"\nversion = "1.0.0"\n',
+        "src/aiuse/__init__.py": '__version__ = "1.0.0"\n',
+        "docs/packaging.md": "by GitHub Actions via Trusted Publishing. Current published release: **`1.0.0`**.\n",
+        "uv.lock": 'name = "aiuse"\nversion = "1.0.0"\n',
+    }
+    for name, content in files.items():
+        (root / name).write_text(content, encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=root, check=True)
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=root, check=True)
+
+    monkeypatch.setattr(release, "REPO_ROOT", root)
+    monkeypatch.setattr(release, "PYPROJECT", root / "pyproject.toml")
+    monkeypatch.setattr(release, "INIT_PY", root / "src" / "aiuse" / "__init__.py")
+    monkeypatch.setattr(release, "UV_LOCK", root / "uv.lock")
+    monkeypatch.setattr(release, "PACKAGING_DOC", root / "docs" / "packaging.md")
+
+    venv_python = root / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("#!/bin/sh\necho 'No module named pytest' >&2\nexit 1\n", encoding="utf-8")
+    venv_python.chmod(0o755)
+    (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "ignore venv"], cwd=root, check=True)
+
+    real_run = release._run
+    attempts = 0
+    seen_commands: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        nonlocal attempts
+        seen_commands.append(list(argv))
+        if argv == ["uv", "run", "--extra", "dev", "pytest", "-q"]:
+            attempts += 1
+            if attempts == 1:
+                raise subprocess.CalledProcessError(1, argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(release, "_run", fake_run)
+    monkeypatch.setattr(release, "_push_main", lambda **kwargs: None)
+    monkeypatch.setattr(release, "_create_tag", lambda version, **kwargs: f"v{version}")
+    monkeypatch.setattr(release, "_default_notes", lambda version: "notes")
+    monkeypatch.setattr(release, "_build_and_release", lambda *args, **kwargs: None)
+    monkeypatch.setattr(release, "_verify_default_path", lambda *args, **kwargs: None)
+
+    argv = ["1.0.1", "--skip-pypi-wait", "--skip-homebrew"]
+    with pytest.raises(subprocess.CalledProcessError):
+        release.main(argv)
+
+    assert attempts == 1
+    assert all((root / name).read_text(encoding="utf-8") == content for name, content in files.items())
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=root,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout
+    assert status == ""
+    assert not any(cmd[0] == str(venv_python) for cmd in seen_commands)
+
+    # Retrying without --allow-dirty succeeds cleanly after the rollback.
+    assert release.main(argv) == 0
+    assert attempts == 2
+    assert 'version = "1.0.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert '__version__ = "1.0.1"' in (root / "src" / "aiuse" / "__init__.py").read_text(encoding="utf-8")
+    assert "Current published release: **`1.0.1`**." in (root / "docs" / "packaging.md").read_text(encoding="utf-8")
+    assert 'version = "1.0.1"' in (root / "uv.lock").read_text(encoding="utf-8")
+    log_head = subprocess.run(
+        ["git", "log", "-n", "1", "--pretty=%s"],
+        cwd=root,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.strip()
+    assert log_head == "Bump version to 1.0.1"
+
+
+def _init_release_repo(tmp_path: Path, monkeypatch, release) -> tuple[Path, dict[str, str]]:
+    root = tmp_path / "repo"
+    (root / "src" / "aiuse").mkdir(parents=True)
+    (root / "docs").mkdir()
+    files = {
+        "pyproject.toml": 'name = "aiuse"\nversion = "1.0.0"\n',
+        "src/aiuse/__init__.py": '__version__ = "1.0.0"\n',
+        "docs/packaging.md": "by GitHub Actions via Trusted Publishing. Current published release: **`1.0.0`**.\n",
+        "uv.lock": 'name = "aiuse"\nversion = "1.0.0"\n',
+    }
+    for name, content in files.items():
+        (root / name).write_text(content, encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=root, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=root, check=True)
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=root, check=True)
+
+    monkeypatch.setattr(release, "REPO_ROOT", root)
+    monkeypatch.setattr(release, "PYPROJECT", root / "pyproject.toml")
+    monkeypatch.setattr(release, "INIT_PY", root / "src" / "aiuse" / "__init__.py")
+    monkeypatch.setattr(release, "UV_LOCK", root / "uv.lock")
+    monkeypatch.setattr(release, "PACKAGING_DOC", root / "docs" / "packaging.md")
+    return root, files
+
+
+def test_allow_dirty_preserves_preexisting_version_file_edits_and_index(monkeypatch, release, tmp_path: Path):
+    root, _files = _init_release_repo(tmp_path, monkeypatch, release)
+
+    # Mixed staged + unstaged edit in pyproject.toml
+    py_staged = 'name = "aiuse"\nversion = "1.0.0"\n# staged note\n'
+    py_worktree = 'name = "aiuse"\nversion = "1.0.0"\n# staged note\n# unstaged note\n'
+    (root / "pyproject.toml").write_text(py_staged, encoding="utf-8")
+    subprocess.run(["git", "add", "pyproject.toml"], cwd=root, check=True)
+    (root / "pyproject.toml").write_text(py_worktree, encoding="utf-8")
+
+    # Unstaged-only edit in docs/packaging.md
+    doc_worktree = (
+        "by GitHub Actions via Trusted Publishing. Current published release: **`1.0.0`**.\nkeep unstaged doc note\n"
+    )
+    (root / "docs" / "packaging.md").write_text(doc_worktree, encoding="utf-8")
+
+    # Staged-only edit in uv.lock
+    lock_staged = 'name = "aiuse"\nversion = "1.0.0"\n# keep staged lock note\n'
+    (root / "uv.lock").write_text(lock_staged, encoding="utf-8")
+    subprocess.run(["git", "add", "uv.lock"], cwd=root, check=True)
+
+    real_run = release._run
+
+    def fake_run(argv, **kwargs):
+        if argv == ["uv", "run", "--extra", "dev", "pytest", "-q"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if argv[:2] == ["git", "commit"]:
+            raise subprocess.CalledProcessError(1, argv)
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(release, "_run", fake_run)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        release.main(["1.0.1", "--allow-dirty", "--skip-pypi-wait", "--skip-homebrew"])
+
+    assert (root / "pyproject.toml").read_text(encoding="utf-8") == py_worktree
+    assert (root / "docs" / "packaging.md").read_text(encoding="utf-8") == doc_worktree
+    assert (root / "uv.lock").read_text(encoding="utf-8") == lock_staged
+    assert (root / "src" / "aiuse" / "__init__.py").read_text(encoding="utf-8") == '__version__ = "1.0.0"\n'
+
+    staged_py = subprocess.run(
+        ["git", "show", ":pyproject.toml"], cwd=root, check=True, text=True, capture_output=True
+    ).stdout
+    staged_lock = subprocess.run(
+        ["git", "show", ":uv.lock"], cwd=root, check=True, text=True, capture_output=True
+    ).stdout
+    staged_names = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"], cwd=root, check=True, text=True, capture_output=True
+    ).stdout.splitlines()
+    unstaged_names = subprocess.run(
+        ["git", "diff", "--name-only"], cwd=root, check=True, text=True, capture_output=True
+    ).stdout.splitlines()
+
+    assert staged_py == py_staged
+    assert staged_lock == lock_staged
+    assert sorted(staged_names) == ["pyproject.toml", "uv.lock"]
+    assert sorted(unstaged_names) == ["docs/packaging.md", "pyproject.toml"]
+
+
+def test_main_rolls_back_partial_mid_bump_failure(monkeypatch, release, tmp_path: Path):
+    root, files = _init_release_repo(tmp_path, monkeypatch, release)
+
+    # Break docs/packaging.md marker so _rewrite_packaging_version fails after
+    # _rewrite_project_version has already written pyproject.toml, __init__.py, and uv.lock.
+    broken_doc = "missing published release line\n"
+    (root / "docs" / "packaging.md").write_text(broken_doc, encoding="utf-8")
+    subprocess.run(["git", "add", "docs/packaging.md"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "break doc marker"], cwd=root, check=True)
+
+    with pytest.raises(release.ReleaseError, match="docs/packaging.md"):
+        release.main(["1.0.1", "--skip-tests", "--skip-pypi-wait", "--skip-homebrew"])
+
+    for name in ("pyproject.toml", "src/aiuse/__init__.py", "uv.lock"):
+        assert (root / name).read_text(encoding="utf-8") == files[name]
+    assert (root / "docs" / "packaging.md").read_text(encoding="utf-8") == broken_doc
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=root, check=True, text=True, capture_output=True
+    ).stdout
+    assert status == ""
+
+
+def test_interrupt_handler_is_signal_safe_and_masks_signals_during_restore(monkeypatch, release, tmp_path: Path):
+    import inspect
+    import os
+    import signal
+
+    root, files = _init_release_repo(tmp_path, monkeypatch, release)
+    original_handler = signal.getsignal(signal.SIGTERM)
+    observed: list[tuple[str, object, bool]] = []
+    real_cleanup = release._cleanup_interrupted_bump
+
+    def spy_cleanup(reason="", *, snapshot=None):
+        in_handler = any(frame.function == "handle_interrupt" for frame in inspect.stack())
+        observed.append((reason, signal.getsignal(signal.SIGTERM), in_handler))
+        real_cleanup(reason, snapshot=snapshot)
+
+    monkeypatch.setattr(release, "_cleanup_interrupted_bump", spy_cleanup)
+
+    with pytest.raises(release.ReleaseError, match="interrupted by SIGTERM"):
+        with release._cleanup_bump_on_interrupt() as state:
+            state["active"] = True
+            release._bump_version("1.0.1", dry_run=False)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    assert observed == [("interrupted during version bump", signal.SIG_IGN, False)]
+    assert signal.getsignal(signal.SIGTERM) is original_handler
+    assert all((root / name).read_text(encoding="utf-8") == content for name, content in files.items())

@@ -109,8 +109,8 @@ nix-check:
 # Extra flags pass through: `just release 2.1.16 --dry-run`
 # Quote values with spaces: `just release 2.1.16 --notes 'Fable cap (pace) fix'`
 release version *args:
-    uv run python packaging/release.py "$@"
+    uv run --extra dev python packaging/release.py "$@"
 
 # Preview release actions without mutating git / remotes.
 release-dry version *args:
-    uv run python packaging/release.py "$1" --dry-run "${@:2}"
+    uv run --extra dev python packaging/release.py "$1" --dry-run "${@:2}"
