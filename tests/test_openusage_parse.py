@@ -614,3 +614,153 @@ def test_from_provider_does_not_stringify_non_str_or_empty_plan(bad_plan):
     assert "OpenUsage resource rem_overflow" not in by_key
     assert by_key["OpenUsage resource rem_valid"].remaining_percent == 25.0
     assert by_key["OpenUsage resource rem_valid"].used_percent == 75.0
+
+
+class _DirtyStr:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def __str__(self) -> str:
+        return self._text
+
+
+def _assert_clean_text(value: str) -> None:
+    assert openusage._CONTROL_CHARS_RE.search(value) is None, f"unsanitized text: {value!r}"
+
+
+def test_from_provider_sanitizes_provider_unknown_labels_and_units():
+    dirty_only = "\x00\x07\x1b\x7f\x85\u2028\u2029\ud800"
+    acc = _from_provider(
+        dirty_only,
+        {
+            "displayName": dirty_only,
+            "resources": {
+                dirty_only: {
+                    "kind": "consumption",
+                    "unit": "percent",
+                    "used": 15.0,
+                    "estimated": True,
+                },
+                "custom\x00\x1b\x7f\u2028\ud800key": {
+                    "kind": "consumption",
+                    "unit": "percent",
+                    "used": 25.0,
+                    "estimated": True,
+                },
+                "credits\x00": {
+                    "kind": "consumption",
+                    "unit": "percent",
+                    "used": 30.0,
+                },
+                "bal\x00_dirty_unit": {
+                    "kind": "balance",
+                    "unit": dirty_only,
+                    "available": 7.0,
+                },
+                "bal_embedded_unit": {
+                    "kind": "balance",
+                    "unit": "tok\x00ens\x1b\u2029\ud800",
+                    "available": 9.0,
+                },
+                "bal_ws_unit": {
+                    "kind": "balance",
+                    "unit": "   ",
+                    "available": 3.0,
+                },
+            },
+        },
+        via="http",
+    )
+    assert acc.provider == "unknown"
+    assert acc.credits_remaining is None
+    _assert_clean_text(acc.provider)
+    for note in acc.notes:
+        _assert_clean_text(note)
+    for w in acc.windows:
+        _assert_clean_text(w.label)
+        _assert_clean_text(w.reset_description or "")
+
+    by_desc = {w.reset_description: w for w in acc.windows}
+    assert by_desc["OpenUsage resource unknown"].label == "unknown unknown"
+    assert by_desc["OpenUsage resource customkey"].label == "unknown customkey"
+    assert by_desc["OpenUsage resource credits"].label == "unknown credits"
+    assert "bal_dirty_unit: 7 units" in acc.notes
+    assert "bal_embedded_unit: 9 tokens" in acc.notes
+    assert "bal_ws_unit: 3 units" in acc.notes
+    assert any("unknown, customkey" in note for note in acc.notes)
+
+    acc_embedded = _from_provider(
+        "cl\x00aude\ud800",
+        {"resources": {"session": {"kind": "consumption", "unit": "percent", "used": 10.0}}},
+        via="cli",
+    )
+    assert acc_embedded.provider == "claude"
+    assert acc_embedded.windows[0].label == "claude session"
+
+
+@pytest.mark.parametrize(
+    ("raw_errors", "expected_note"),
+    [
+        (
+            [
+                "\x00\x1b\u2028\ud800",
+                "   ",
+                {},
+                {"providerId": "\x00\x1b", "message": "\x00\ud800"},
+                {"providerId": "\x00\x1b", "message": "err\x00one\ud800"},
+                {"providerId": "cl\x00aude\ud800", "message": "\x00\x1b\ud800"},
+                {"providerId": "co\x00dex", "message": "do\x07wn\u2029"},
+                "str\x00msg\ud800",
+            ],
+            "OpenUsage errors: ?: errone; claude: unknown; codex: down; strmsg",
+        ),
+        ([_DirtyStr("fb\x00msg\x1b\ud800")], "OpenUsage errors: fbmsg"),
+        (["\x00\x1b\ud800", "   ", {}, {"providerId": "\x00", "message": "\ud800"}], None),
+        ("   ", None),
+        ("\x00\x07\ud800", None),
+    ],
+)
+def test_collect_openusage_ai_sanitizes_errors_in_notes(monkeypatch, raw_errors, expected_note):
+    monkeypatch.setattr(
+        openusage,
+        "_fetch_limits_gated",
+        lambda **_kw: ({"providers": {"claude": {"resources": {}}}, "errors": raw_errors}, "http", None),
+    )
+    accounts = collect_openusage_ai(try_launch_app=False)
+    for note in accounts[0].notes:
+        _assert_clean_text(note)
+    err_notes = [n for n in accounts[0].notes if n.startswith("OpenUsage errors:")]
+    if expected_note is None:
+        assert err_notes == []
+    else:
+        assert err_notes == [expected_note]
+
+
+@pytest.mark.parametrize(
+    ("raw_errors", "expected_detail"),
+    [
+        (
+            [
+                "\x00\x1b\ud800",
+                {},
+                {"providerId": "\x00", "message": "bad\x00\ud800"},
+                {"providerId": "cl\x00aude", "message": "\x00\x1b"},
+                _DirtyStr("fb\x00err\ud800"),
+            ],
+            "?: bad; claude: unknown; fberr",
+        ),
+        (["\x00\x1b\ud800", "   ", {}, {"providerId": "\x00", "message": "\ud800"}], "no providers in response"),
+        ("   ", "no providers in response"),
+    ],
+)
+def test_collect_openusage_ai_sanitizes_errors_in_collector_error(monkeypatch, raw_errors, expected_detail):
+    monkeypatch.setattr(
+        openusage,
+        "_fetch_limits_gated",
+        lambda **_kw: ({"providers": {}, "errors": raw_errors}, "http", None),
+    )
+    with pytest.raises(CollectorError) as exc_info:
+        collect_openusage_ai(try_launch_app=False)
+    msg = str(exc_info.value)
+    _assert_clean_text(msg)
+    assert msg == f"OpenUsage returned no provider data ({expected_detail})"

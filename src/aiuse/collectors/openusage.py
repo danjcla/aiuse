@@ -98,6 +98,20 @@ def _clean_text(value: Any) -> str:
     return _CONTROL_CHARS_RE.sub("", value).strip()
 
 
+def _format_error_entry(entry: Any) -> str:
+    if isinstance(entry, dict):
+        if not entry:
+            return ""
+        pid_raw = entry.get("providerId", "?")
+        pid = _clean_text(pid_raw if isinstance(pid_raw, str) else str(pid_raw)) or "?"
+        msg_raw = entry.get("message", entry)
+        msg = _clean_text(msg_raw if isinstance(msg_raw, str) else str(msg_raw))
+        if not msg:
+            return "" if pid == "?" else f"{pid}: unknown"
+        return f"{pid}: {msg}"
+    return _clean_text(entry if isinstance(entry, str) else str(entry))
+
+
 # Two unrelated products ship a binary called ``openusage``. OpenUsage.app's
 # CLI (a symlink to the bundled helper below, installed from Settings →
 # Command Line) prints JSON and exits; openusage.sh's Go binary opens a
@@ -278,18 +292,12 @@ def collect_openusage_ai(
     else:
         errors = []
     if errors and accounts:
-        err_note = "OpenUsage errors: " + "; ".join(
-            f"{e.get('providerId', '?')}: {e.get('message', e)}" if isinstance(e, dict) else str(e) for e in errors[:8]
-        )
-        accounts[0].notes = list(accounts[0].notes) + [err_note]
+        err_bits = [bit for e in errors[:8] if (bit := _format_error_entry(e))]
+        if err_bits:
+            accounts[0].notes = list(accounts[0].notes) + ["OpenUsage errors: " + "; ".join(err_bits)]
 
     if not accounts:
-        err_bits = []
-        for e in errors[:5]:
-            if isinstance(e, dict):
-                err_bits.append(f"{e.get('providerId', '?')}: {e.get('message', e)}")
-            else:
-                err_bits.append(str(e))
+        err_bits = [bit for e in errors[:5] if (bit := _format_error_entry(e))]
         detail = "; ".join(err_bits) if err_bits else "no providers in response"
         raise CollectorError(f"OpenUsage returned no provider data ({detail})")
 
@@ -499,14 +507,14 @@ def _try_open_app() -> None:
 
 
 def _from_provider(provider_id: str, body: dict[str, Any], *, via: str) -> AccountUsage:
-    provider = provider_id.lower().replace(" ", "-")
+    provider = _clean_text(provider_id).lower().replace(" ", "-") or "unknown"
     # Normalize family ids used by OpenUsage
     if provider == "opencodego":
         provider = "opencode"
     raw_display = body.get("displayName")
     display = _clean_text(raw_display) if isinstance(raw_display, str) else ""
     if not display:
-        display = _clean_text(provider) or provider
+        display = _clean_text(provider) or "unknown"
     raw_plan = body.get("plan")
     plan = (_clean_text(raw_plan) or None) if isinstance(raw_plan, str) else None
     resources_value = body.get("resources")
@@ -527,8 +535,10 @@ def _from_provider(provider_id: str, body: dict[str, Any], *, via: str) -> Accou
             continue
         kind = str(res.get("kind") or "")
         unit = str(res.get("unit") or "")
+        clean_unit = _clean_text(unit) or "units"
         label_key = str(res_id)
-        pretty = _RESOURCE_LABELS.get(label_key, label_key)
+        clean_label_key = _clean_text(label_key) or "unknown"
+        pretty = _RESOURCE_LABELS.get(label_key, clean_label_key)
         if res.get("estimated") is True:
             estimated_resources.append(pretty)
 
@@ -544,7 +554,7 @@ def _from_provider(provider_id: str, body: dict[str, Any], *, via: str) -> Accou
                 credits_remaining = available
                 notes.append(f"{pretty}: {available:g} credits")
             else:
-                notes.append(f"{pretty}: {available:g} {unit or 'units'}")
+                notes.append(f"{pretty}: {available:g} {clean_unit}")
             continue
 
         if kind != "consumption":
@@ -619,7 +629,7 @@ def _from_provider(provider_id: str, body: dict[str, Any], *, via: str) -> Accou
                 remaining_percent=rem_pct,
                 resets_at=resets_at,
                 window_minutes=window_minutes,
-                reset_description=f"OpenUsage resource {label_key}",
+                reset_description=f"OpenUsage resource {clean_label_key}",
                 raw=res,
             )
         )
