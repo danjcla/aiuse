@@ -223,33 +223,100 @@ def _version_files() -> list[str]:
     return files
 
 
-def _cleanup_interrupted_bump(reason: str = "interrupted during version bump") -> None:
-    """Discard this run's uncommitted version bump, without touching other paths."""
+_VersionSnapshot = tuple[dict[str, bytes | None], dict[str, tuple[str, str]]]
+
+
+def _read_index_entries(files: list[str]) -> dict[str, tuple[str, str]]:
+    """Return stage-0 ``(mode, oid)`` index entries for ``files``."""
+    proc = subprocess.run(
+        ["git", "ls-files", "-s", "-z", "--", *files],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+    )
+    entries: dict[str, tuple[str, str]] = {}
+    for raw_entry in proc.stdout.split(b"\0"):
+        if not raw_entry:
+            continue
+        meta, rel_bytes = raw_entry.split(b"\t", 1)
+        mode, oid, stage = meta.decode("ascii").split(" ")
+        rel = rel_bytes.decode("utf-8")
+        if stage != "0":
+            raise ReleaseError(f"cannot snapshot unmerged version file: {rel}")
+        entries[rel] = (mode, oid)
+    return entries
+
+
+def _snapshot_version_files() -> _VersionSnapshot:
+    """Capture pre-bump bytes and index state so ``--allow-dirty`` edits survive rollback."""
+    files = _version_files()
+    worktree: dict[str, bytes | None] = {}
+    for rel in files:
+        path = REPO_ROOT / rel
+        worktree[rel] = path.read_bytes() if path.is_file() else None
+    return worktree, _read_index_entries(files)
+
+
+def _cleanup_interrupted_bump(
+    reason: str = "interrupted during version bump",
+    *,
+    snapshot: _VersionSnapshot | None = None,
+) -> None:
+    """Restore only this run's version files without clobbering pre-existing edits."""
     files = _version_files()
     _log(f"{reason}; restoring only: {', '.join(files)}")
-    _run(["git", "restore", "--staged", "--worktree", "--", *files])
+    if snapshot is None:
+        _run(["git", "restore", "--staged", "--worktree", "--", *files])
+        return
+
+    saved_worktree, saved_index = snapshot
+    for rel, saved_bytes in saved_worktree.items():
+        path = REPO_ROOT / rel
+        if saved_bytes is None:
+            path.unlink(missing_ok=True)
+        elif not path.is_file() or path.read_bytes() != saved_bytes:
+            path.write_bytes(saved_bytes)
+
+    current_index = _read_index_entries(list(saved_worktree))
+    for rel in saved_worktree:
+        saved_entry = saved_index.get(rel)
+        if current_index.get(rel) == saved_entry:
+            continue
+        if saved_entry is not None:
+            mode, oid = saved_entry
+            _run(["git", "update-index", "--cacheinfo", f"{mode},{oid},{rel}"])
+        else:
+            _run(["git", "rm", "--cached", "--ignore-unmatch", "-q", "--", rel])
 
 
 @contextmanager
-def _cleanup_bump_on_interrupt() -> Iterator[dict[str, bool]]:
-    """Clean up only after a successful bump and before its commit completes."""
+def _cleanup_bump_on_interrupt(*, dry_run: bool = False) -> Iterator[dict[str, bool]]:
+    """Snapshot version files and restore them if a bump fails or is interrupted before commit."""
     state = {"active": False}
+    interrupted_signum: int | None = None
+    snapshot = None if dry_run else _snapshot_version_files()
     previous_handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
 
     def handle_interrupt(signum: int, _frame: object) -> None:
-        if state["active"]:
-            state["active"] = False
-            _cleanup_interrupted_bump()
-        raise ReleaseError(f"interrupted by {signal.Signals(signum).name}")
+        nonlocal interrupted_signum
+        interrupted_signum = signum
+        raise KeyboardInterrupt
 
     for signum in previous_handlers:
         signal.signal(signum, handle_interrupt)
     try:
         yield state
-    except BaseException:
+    except BaseException as exc:
         if state["active"]:
             state["active"] = False
-            _cleanup_interrupted_bump("failed before version commit")
+            for signum in previous_handlers:
+                signal.signal(signum, signal.SIG_IGN)
+            reason = (
+                "interrupted during version bump" if interrupted_signum is not None else "failed before version commit"
+            )
+            _cleanup_interrupted_bump(reason, snapshot=snapshot)
+        if isinstance(exc, KeyboardInterrupt) and interrupted_signum is not None:
+            raise ReleaseError(f"interrupted by {signal.Signals(interrupted_signum).name}") from exc
         raise
     finally:
         for signum, previous in previous_handlers.items():
@@ -600,9 +667,9 @@ def main(argv: list[str] | None = None) -> int:
         _log("version already set; continuing with tag/release/homebrew steps")
         _push_main(dry_run=dry)
     else:
-        with _cleanup_bump_on_interrupt() as bump_state:
-            _bump_version(version, dry_run=dry)
+        with _cleanup_bump_on_interrupt(dry_run=dry) as bump_state:
             bump_state["active"] = not dry
+            _bump_version(version, dry_run=dry)
             _run_tests(skip_tests=bool(args.skip_tests), dry_run=dry)
             _commit_version(version, dry_run=dry)
             bump_state["active"] = False
