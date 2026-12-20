@@ -339,7 +339,7 @@ class _ServeState:
         return {
             "snapshot": enrich_snapshot(
                 snapshot.to_dict(),
-                notes=load_active_notes(),
+                notes=load_active_notes(config=self.config),
                 client_limits=load_client_limits(self.config),
                 check_frozen=True,
                 credit_overrides=load_overrides(self.config),
@@ -377,7 +377,7 @@ def _payload_from_disk_row(row: dict[str, Any], *, config: dict[str, Any]) -> di
     apply_hidden_pools_dict(snap, config)
     snap = enrich_snapshot(
         snap,
-        notes=load_active_notes(),
+        notes=load_active_notes(config=config),
         client_limits=load_client_limits(config),
         check_frozen=True,
         credit_overrides=load_overrides(config),

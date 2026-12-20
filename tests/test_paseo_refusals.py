@@ -463,3 +463,172 @@ def test_load_client_limits_surfaces_the_antigravity_capacity_error():
     # Quota-based fields stay untouched: the entry never carries usable_now.
     assert all("usable_now" not in entry for entry in entries)
     assert "pi" not in limits
+
+
+# ── Anthropic Console monthly API spend cap (#176) ─────────────────────────
+
+
+ANTHROPIC_ORG_SPEND_CAP = (
+    '[System Error] 400 {"type":"error","error":{"type":"invalid_request_error",'
+    '"message":"You have reached your specified API usage limits. '
+    'You will regain access on 2027-01-01 at 00:00 UTC."},"request_id":"req_011CiD7kGV8tCEM5M3h6wJcL"}'
+)
+ANTHROPIC_WS_SPEND_CAP = (
+    '[System Error] 400 {"type":"error","error":{"type":"invalid_request_error",'
+    '"message":"You have reached your specified workspace API usage limits. '
+    'You will regain access on 2027-01-01 at 00:00 UTC."}}'
+)
+ANTHROPIC_UNRELATED_400 = (
+    '[System Error] 400 {"type":"error","error":{"type":"invalid_request_error",'
+    '"message":"max_tokens: Field required"}}'
+)
+
+
+def test_parse_anthropic_spend_limit_org_workspace_malformed_and_unrelated():
+    from aiuse.paseo_refusals import parse_anthropic_spend_limit
+
+    assert parse_anthropic_spend_limit(ANTHROPIC_ORG_SPEND_CAP) == (
+        "organization",
+        parse_dt("2027-01-01T00:00:00+00:00"),
+    )
+    assert parse_anthropic_spend_limit(ANTHROPIC_WS_SPEND_CAP) == (
+        "workspace",
+        parse_dt("2027-01-01T00:00:00+00:00"),
+    )
+    for bad in (
+        "You have reached your specified API usage limits. You will regain access on 2027-02-30 at 00:00 UTC.",
+        "You have reached your specified API usage limits. You will regain access on 2027-13-01 at 00:00 UTC.",
+        "You have reached your specified API usage limits. You will regain access on 2027-01-01 at 25:00 UTC.",
+        "You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00.",
+        ANTHROPIC_UNRELATED_400,
+    ):
+        assert parse_anthropic_spend_limit(bad) is None
+
+
+def test_pi_anthropic_org_spend_limit_requires_shared_org_and_maps_to_omp_claude():
+    now = parse_dt("2026-12-20T14:20:00+00:00")
+    assert now is not None
+    _write_agent("proj", "anth-1", _agent("pi", "anthropic/claude-sonnet-5-5", ANTHROPIC_ORG_SPEND_CAP, now=now))
+
+    # Without shared-organization evidence, Pi -> omp mapping fails closed.
+    assert scan_paseo_quota_refusals(now=now) == []
+    assert scan_paseo_throttle(now=now) is None
+
+    # With [credits.pi] anthropic_organization configured, it maps to omp/claude.
+    cfg = {"credits": {"pi": {"anthropic_organization": "Freedom Included"}}}
+    refusals = scan_paseo_quota_refusals(now=now, config=cfg)
+    assert len(refusals) == 1
+    r = refusals[0]
+    assert (r["provider"], r["pool_family"]) == ("omp", "claude")
+    assert parse_dt(r["resets_at"]) == parse_dt("2027-01-01T00:00:00+00:00")
+    assert r["organization"] == "Freedom Included"
+    assert r["scope"] == "organization"
+    assert r["refusal_kind"] == "monthly_spend_limit"
+    assert r["evidence_provider"] == "pi"
+    assert r["evidence_model"] == "anthropic/claude-sonnet-5-5"
+
+    # Also accepted when carried in agent metadata.
+    doc = _agent("pi", "anthropic/claude-sonnet-5-5", ANTHROPIC_ORG_SPEND_CAP, now=now)
+    doc["metadata"] = {"anthropic_organization": "Meta Org"}
+    _write_agent("proj", "anth-meta", doc)
+    refusals = scan_paseo_quota_refusals(now=now)
+    assert len(refusals) == 1
+    assert refusals[0]["organization"] == "Meta Org"
+
+
+def test_pi_anthropic_workspace_expired_and_other_transports_are_ignored():
+    now = parse_dt("2026-12-20T14:20:00+00:00")
+    assert now is not None
+    cfg = {"credits": {"pi": {"anthropic_organization": "Freedom Included"}}}
+
+    # Workspace-only spend cap must not block org-level omp/claude.
+    _write_agent("proj", "anth-ws", _agent("pi", "anthropic/claude-sonnet-5-5", ANTHROPIC_WS_SPEND_CAP, now=now))
+    # Unrelated HTTP 400 and malformed date produce neither note nor throttle.
+    _write_agent("proj", "anth-400", _agent("pi", "anthropic/claude-sonnet-5-5", ANTHROPIC_UNRELATED_400, now=now))
+    bad_date = "You have reached your specified API usage limits. You will regain access on 2027-02-30 at 00:00 UTC."
+    _write_agent("proj", "anth-bad", _agent("pi", "anthropic/claude-sonnet-5-5", bad_date, now=now))
+    # Non-Anthropic transports never map to omp/claude.
+    _write_agent("proj", "anth-claude", _agent("claude", "claude-sonnet-5-5", ANTHROPIC_ORG_SPEND_CAP, now=now))
+    _write_agent("proj", "anth-oai", _agent("pi", "openai/gpt-6.1-sol", ANTHROPIC_ORG_SPEND_CAP, now=now))
+    _write_agent("proj", "anth-zai", _agent("pi", "zai/glm-5.3-flash", ANTHROPIC_ORG_SPEND_CAP, now=now))
+    _write_agent(
+        "proj", "anth-oc", _agent("pi", "opencode-go-dclark/deepseek-v4.1-flash", ANTHROPIC_ORG_SPEND_CAP, now=now)
+    )
+    assert scan_paseo_quota_refusals(now=now, config=cfg) == []
+    assert scan_paseo_throttle(now=now) is None
+
+    # Expired org spend limit is ignored.
+    _write_agent("proj", "anth-exp", _agent("pi", "anthropic/claude-sonnet-5-5", ANTHROPIC_ORG_SPEND_CAP, now=now))
+    after_reset = parse_dt("2027-01-01T00:00:00+00:00")
+    assert scan_paseo_quota_refusals(now=after_reset, config=cfg) == []
+
+
+def test_anthropic_spend_cap_survives_provider_switch_close_and_delete_until_same_route_succeeds():
+    now = parse_dt("2026-12-20T14:20:00+00:00")
+    assert now is not None
+    cfg = {"credits": {"pi": {"anthropic_organization": "Freedom Included"}}}
+    evidence_file = paseo_refusals.paseo_agents_dir() / "proj" / "anth-recover.json"
+    doc = _agent("pi", "anthropic/claude-sonnet-5-5", ANTHROPIC_ORG_SPEND_CAP, now=now)
+    _write_agent("proj", "anth-recover", doc)
+
+    notes = load_active_notes(now=now, config=cfg)
+    (note,) = [n for n in notes if n.get("provider") == "omp" and n.get("pool_family") == "claude"]
+    assert (agent_notes.notes_dir() / "omp-claude.json").is_file()
+
+    # Switching the agent to a different Pi namespace does NOT clear the refused route.
+    switched_ns = dict(
+        doc,
+        lastStatus="idle",
+        lastError=None,
+        runtimeInfo={"provider": "pi", "model": "opencode-go-dclark/deepseek-v4.1-flash"},
+    )
+    evidence_file.write_text(json.dumps(switched_ns))
+    assert not paseo_refusals.paseo_note_evidence_gone(str(evidence_file), note=note)
+    assert load_active_notes(now=now + timedelta(minutes=2), config=cfg)
+
+    # Switching the agent to another provider does NOT clear the refused route either.
+    switched_prov = dict(
+        doc,
+        provider="codex",
+        lastStatus="idle",
+        lastError=None,
+        runtimeInfo={"provider": "codex", "model": "gpt-6-luna"},
+    )
+    evidence_file.write_text(json.dumps(switched_prov))
+    assert not paseo_refusals.paseo_note_evidence_gone(str(evidence_file), note=note)
+    assert load_active_notes(now=now + timedelta(minutes=3), config=cfg)
+
+    # Closing the tab or deleting the evidence file does NOT prematurely clear a dated monthly spend limit.
+    closed_doc = dict(doc, lastStatus="closed", lastError=None)
+    evidence_file.write_text(json.dumps(closed_doc))
+    assert not paseo_refusals.paseo_note_evidence_gone(str(evidence_file), note=note)
+    evidence_file.unlink()
+    assert not paseo_refusals.paseo_note_evidence_gone(str(evidence_file), note=note)
+    assert load_active_notes(now=now + timedelta(minutes=4), config=cfg)
+
+    # Only a subsequent success on the same refused route (pi + anthropic/*) clears the note.
+    recovered = dict(doc, lastStatus="idle", lastError=None)
+    evidence_file.write_text(json.dumps(recovered))
+    assert paseo_refusals.paseo_note_evidence_gone(str(evidence_file), note=note)
+    assert load_active_notes(now=now + timedelta(minutes=5), config=cfg) == []
+    assert not (agent_notes.notes_dir() / "omp-claude.json").exists()
+
+
+def test_antigravity_family_switch_does_not_clear_refused_pool_note():
+    now = utcnow()
+    evidence_file = paseo_refusals.paseo_agents_dir() / "proj" / "agy-switch.json"
+    doc = _agent("antigravity", "claude-sonnet-5-5-medium", AGY_GPT, now=now)
+    _write_agent("proj", "agy-switch", doc)
+
+    notes = load_active_notes(now=now)
+    (note,) = [n for n in notes if n.get("provider") == "antigravity" and n.get("pool_family") == "claude_gpt"]
+
+    switched = dict(
+        doc,
+        lastStatus="idle",
+        lastError=None,
+        runtimeInfo={"provider": "antigravity", "model": "gemini-4-argon-high"},
+    )
+    evidence_file.write_text(json.dumps(switched))
+    assert not paseo_refusals.paseo_note_evidence_gone(str(evidence_file), note=note)
+    assert any(n.get("pool_family") == "claude_gpt" for n in load_active_notes(now=now + timedelta(minutes=2)))

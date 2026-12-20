@@ -327,3 +327,153 @@ def test_envelope_does_not_duplicate_an_excluded_pool(tmp_path, capsys):
     assert payload["available"] == []
     assert [e["provider"] for e in payload["excluded"]] == ["codex"]
     assert payload["unavailable"] == []
+
+
+def test_omp_monthly_spend_cap_note_uses_earlier_reset_and_preserves_grant_and_siblings():
+    grant_expiry = "2027-01-08T00:00:00+00:00"
+    spend_reset = "2027-01-01T00:00:00+00:00"
+    now = parse_dt("2026-12-20T14:20:00+00:00")
+    assert now is not None
+
+    def _omp_grant(org: str) -> dict:
+        return {
+            "provider": "omp",
+            "account": org,
+            "console_organization": org,
+            "source": "codexbar",
+            "billing_kind": "subscription_window",
+            "balance_usd": 149.46,
+            "spent_usd": 50.54,
+            "collected_at": now.isoformat(),
+            "windows": [
+                {
+                    "label": "credits",
+                    "used_percent": 25.27,
+                    "remaining_percent": 74.73,
+                    "resets_at": grant_expiry,
+                    "window_minutes": 43200,
+                    "window_id": "claude-cloud-credits",
+                    "refill_capacity": 200.0,
+                    "refill_capacity_unit": "usd",
+                }
+            ],
+        }
+
+    omp_openai = {
+        "provider": "omp",
+        "account": "OpenAI API key",
+        "source": "omp_models_yml",
+        "billing_kind": "payg_api",
+        "collected_at": now.isoformat(),
+        "api_key_pool": {"usable": True, "available_at": None, "reason": None},
+        "windows": [
+            {
+                "label": "OpenAI API key",
+                "pool_family": "openai_api",
+                "window_id": "omp-openai-api-key",
+            }
+        ],
+    }
+    claude_sub = {
+        "provider": "claude",
+        "account": "me@example.com",
+        "source": "cswap",
+        "billing_kind": "subscription_window",
+        "collected_at": now.isoformat(),
+        "windows": [
+            {
+                "label": "Claude Code weekly",
+                "used_percent": 20.0,
+                "remaining_percent": 80.0,
+                "resets_at": "2026-12-25T10:00:00+00:00",
+                "window_minutes": 10080,
+            }
+        ],
+    }
+    opencode = {
+        "provider": "opencode-go",
+        "account": "dclark",
+        "source": "opencode_go",
+        "billing_kind": "subscription_window",
+        "collected_at": now.isoformat(),
+        "windows": [
+            {
+                "label": "OpenCode Go weekly",
+                "used_percent": 40.0,
+                "remaining_percent": 60.0,
+                "resets_at": "2026-12-21T00:00:00+00:00",
+                "window_minutes": 10080,
+            }
+        ],
+    }
+
+    org_note = {
+        "provider": "omp",
+        "pool_family": "claude",
+        "resets_at": spend_reset,
+        "reason": "Anthropic organization API spend limit",
+        "refusal_kind": "monthly_spend_limit",
+        "scope": "organization",
+        "organization": "Freedom Included",
+        "source": "agent-reported",
+    }
+    snap = enrich_snapshot(
+        {
+            "collected_at": now.isoformat(),
+            "accounts": [_omp_grant("Freedom Included"), _omp_grant("Other Org"), omp_openai, claude_sub, opencode],
+        },
+        now=now,
+        notes=[org_note],
+    )
+    (unavail,) = unavailable_pools(snap, now=now)
+    assert unavail["provider"] == "omp"
+    assert unavail["account"] == "Freedom Included"
+    assert unavail["reason"] == "exhausted"
+    assert unavail["recovery"] == "reset"
+    assert _same(unavail["available_at"], spend_reset)
+    assert unavail["headroom_percent"] == pytest.approx(74.73)
+
+    # Grant balance and expiry remain preserved on the underlying account/window.
+    freedom_acct = snap["accounts"][0]
+    assert freedom_acct["balance_usd"] == pytest.approx(149.46)
+    assert _same(freedom_acct["windows"][0]["resets_at"], grant_expiry)
+    assert _same(freedom_acct["available_at"], spend_reset)
+
+    # Other org, omp openai_api, claude subscription, and opencode-go remain available.
+    avail_keys = {(p["provider"], p["account"], p["pool_family"]) for p in available_pools(snap)}
+    assert ("omp", "Other Org", "claude") in avail_keys
+    assert ("omp", "OpenAI API key", "openai_api") in avail_keys
+    assert ("claude", "me@example.com", "default") in avail_keys
+    assert ("opencode-go", "dclark", None) in avail_keys
+
+    # Manual note-exhausted without refusal_kind/organization also uses the earlier reset.
+    manual_note = {
+        "provider": "omp",
+        "pool_family": "claude",
+        "resets_at": spend_reset,
+        "reason": "manual note",
+        "source": "agent-reported",
+    }
+    manual_snap = enrich_snapshot(
+        {"collected_at": now.isoformat(), "accounts": [_omp_grant("Freedom Included")]}, now=now, notes=[manual_note]
+    )
+    (manual_unavail,) = unavailable_pools(manual_snap, now=now)
+    assert _same(manual_unavail["available_at"], spend_reset)
+    assert manual_unavail["recovery"] == "reset"
+    assert manual_unavail["headroom_percent"] == pytest.approx(74.73)
+
+    # Workspace-scoped note must not block an org-level omp account without a matching workspace.
+    ws_note = {
+        "provider": "omp",
+        "pool_family": "claude",
+        "resets_at": spend_reset,
+        "reason": "workspace limit",
+        "scope": "workspace",
+        "workspace": "Default",
+        "source": "agent-reported",
+    }
+    ws_snap = enrich_snapshot(
+        {"collected_at": now.isoformat(), "accounts": [_omp_grant("Freedom Included")]}, now=now, notes=[ws_note]
+    )
+    assert unavailable_pools(ws_snap, now=now) == []
+    assert len(available_pools(ws_snap)) == 1
