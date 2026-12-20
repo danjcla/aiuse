@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import numbers
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
@@ -19,9 +20,11 @@ from aiuse.analysis.ranking import (
     _BAND_USE,
     _DEFAULT_MIN_ELAPSED_FRACTION,
     _FALLBACK_PRICE_USD,
+    _MAX_COPY_DEPTH,
     _alert_queue_priority,
     _as_utc,
     _conserve_use_readiness,
+    _copy_mapping,
     _finite_float,
     _gated_waste_fraction,
     _known_reset_priority,
@@ -32,6 +35,7 @@ from aiuse.analysis.ranking import (
     _pool_id_for_label,
     _Pricing,
     _safe_str,
+    _sanitize_plans,
     _valid_window_minutes,
     alert_priority_band,
     alert_sort_key,
@@ -120,6 +124,80 @@ class TestPrimitives:
         assert math.copysign(1.0, res) == 1.0
         assert _finite_float(5) == 5.0
         assert _finite_float(-2.5) == -2.5
+
+    @pytest.mark.parametrize("exc_cls", [OverflowError, ValueError, TypeError])
+    def test_finite_float_catches_custom_real_errors(self, exc_cls: type[Exception]) -> None:
+        class _RaisingReal(numbers.Real):
+            def __float__(self) -> float:
+                raise exc_cls("boom")
+
+            def __abs__(self) -> Any:
+                return NotImplemented
+
+            def __add__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __ceil__(self) -> int:
+                return 0
+
+            def __eq__(self, other: object) -> bool:
+                return False
+
+            def __floor__(self) -> int:
+                return 0
+
+            def __floordiv__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __le__(self, other: Any) -> bool:
+                return False
+
+            def __lt__(self, other: Any) -> bool:
+                return False
+
+            def __mod__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __mul__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __neg__(self) -> Any:
+                return NotImplemented
+
+            def __pos__(self) -> Any:
+                return NotImplemented
+
+            def __pow__(self, exponent: Any) -> Any:
+                return NotImplemented
+
+            def __radd__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __rfloordiv__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __rmod__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __rmul__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __round__(self, ndigits: int | None = None) -> Any:
+                return 0
+
+            def __rpow__(self, base: Any) -> Any:
+                return NotImplemented
+
+            def __rtruediv__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __truediv__(self, other: Any) -> Any:
+                return NotImplemented
+
+            def __trunc__(self) -> int:
+                return 0
+
+        assert _finite_float(_RaisingReal()) is None
 
     def test_as_utc_normalizes_naive_and_offset_datetimes(self) -> None:
         naive = datetime(2026, 6, 1, 12, 0)
@@ -383,6 +461,129 @@ class TestConfigAndPricingGuards:
                 window_minutes=300,
             )
             assert pricing.window_at_risk_usd("claude", "a@x", bad_window, now=now_naive) == 0.0
+
+    def test_copy_mapping_guards_cycles_and_depth_cap(self) -> None:
+        cyclic: dict[str, Any] = {"claude": {"monthly_price": 200}}
+        cyclic["self"] = cyclic
+        copied = _copy_mapping(cyclic)
+        assert copied == {"claude": {"monthly_price": 200}, "self": {}}
+        pricing = _Pricing.from_config({"plans": cyclic})
+        assert pricing.capacity_usd("claude", "a@x", 50.0, 300) > 0.0
+        assert _sanitize_plans(cyclic)["self"] == {}
+
+        left: dict[str, Any] = {}
+        right: dict[str, Any] = {"left": left}
+        left["right"] = right
+        assert _copy_mapping(left) == {"right": {"left": {}}}
+
+        shared: dict[str, Any] = {"monthly_price": 200}
+        dag = {"claude": shared, "codex": shared}
+        dag_copy = _copy_mapping(dag)
+        assert dag_copy == {"claude": {"monthly_price": 200}, "codex": {"monthly_price": 200}}
+        assert dag_copy["claude"] is not dag_copy["codex"]
+
+        deep: dict[str, Any] = {"leaf": 1}
+        for _ in range(_MAX_COPY_DEPTH + 10):
+            deep = {"nested": deep}
+        deep_copy = _copy_mapping(deep)
+        node: Any = deep_copy
+        depth = 0
+        while isinstance(node, dict) and "nested" in node:
+            node = node["nested"]
+            depth += 1
+        assert depth == _MAX_COPY_DEPTH
+        assert node == {}
+
+        direct_cyclic = _Pricing(plans=cyclic, waking_hours=16.0, fallback_price=10.0)
+        assert direct_cyclic.capacity_usd("claude", "a@x", 50.0, 300) > 0.0
+
+        deep_plans: dict[str, Any] = {"monthly_price": 200}
+        for _ in range(_MAX_COPY_DEPTH + 10):
+            deep_plans = {"nested": deep_plans}
+        sanitized_deep: Any = _sanitize_plans({"claude": deep_plans})["claude"]
+        s_depth = 0
+        while isinstance(sanitized_deep, dict) and "nested" in sanitized_deep:
+            sanitized_deep = sanitized_deep["nested"]
+            s_depth += 1
+        assert s_depth == _MAX_COPY_DEPTH - 1
+        assert sanitized_deep == {}
+
+    def test_capacity_usd_sanitizes_monthly_price_and_value_multiplier(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        fallback_cap = _Pricing.from_config({"plans": {"claude": {"monthly_price": _FALLBACK_PRICE_USD}}}).capacity_usd(
+            "claude", "a@x", 50.0, 300
+        )
+        for bad_price in [10**400, True, False, float("nan"), float("inf"), "bad", None]:
+            pricing = _Pricing.from_config({"plans": {"claude": {"monthly_price": bad_price}}})
+            got = pricing.capacity_usd("claude", "a@x", 50.0, 300)
+            _assert_clean_float(got, non_negative=True)
+            assert got == pytest.approx(fallback_cap)
+
+        nested_bad_pricing = _Pricing.from_config(
+            {
+                "plans": {
+                    "claude": {
+                        "monthly_price": 200,
+                        "a@x": {"monthly_price": 10**400},
+                        "phases": [{"monthly_price": 10**400}],
+                    }
+                }
+            }
+        )
+        base_pricing = _Pricing.from_config({"plans": {"claude": {"monthly_price": 200}}})
+        base_cap = base_pricing.capacity_usd("claude", "a@x", 50.0, 300)
+        assert nested_bad_pricing.capacity_usd("claude", "a@x", 50.0, 300) == pytest.approx(base_cap)
+
+        seen_meta: list[dict[str, Any] | None] = []
+        orig_mult = ranking.window_value_multiplier
+
+        def _spy_mult(plan_meta: dict[str, Any] | None, window_minutes: int | None) -> float:
+            seen_meta.append(plan_meta)
+            return orig_mult(plan_meta, window_minutes)
+
+        monkeypatch.setattr(ranking, "window_value_multiplier", _spy_mult)
+        for bad_mult in ["bad", None, 10**400, True, False, float("nan"), float("inf")]:
+            pricing = _Pricing.from_config(
+                {"plans": {"claude": {"monthly_price": 200, "value_multiplier": {"5h": bad_mult}}}}
+            )
+            got = pricing.capacity_usd("claude", "a@x", 50.0, 300)
+            _assert_clean_float(got, non_negative=True)
+            assert got == pytest.approx(base_cap)
+            assert seen_meta[-1] is not None
+            assert seen_meta[-1]["value_multiplier"] == {}
+
+    def test_window_at_risk_usd_normalizes_naive_resets_at(self) -> None:
+        pricing = _Pricing.from_config({"plans": {"claude": {"monthly_price": 200}}})
+        now_naive = datetime(2026, 6, 1, 12, 0)
+        now_utc = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+        naive_window = QuotaWindow(
+            label="5h",
+            remaining_percent=80.0,
+            resets_at=datetime(2026, 6, 1, 14, 0),
+            window_minutes=300,
+        )
+        utc_window = QuotaWindow(
+            label="5h",
+            remaining_percent=80.0,
+            resets_at=datetime(2026, 6, 1, 14, 0, tzinfo=timezone.utc),
+            window_minutes=300,
+        )
+        expected = pricing.window_at_risk_usd("claude", "a@x", utc_window, now=now_utc)
+        got_naive_both = pricing.window_at_risk_usd("claude", "a@x", naive_window, now=now_naive)
+        got_naive_reset = pricing.window_at_risk_usd("claude", "a@x", naive_window, now=now_utc)
+        got_wall_clock = pricing.window_at_risk_usd("claude", "a@x", naive_window, now=None)
+        assert got_naive_both == pytest.approx(expected)
+        assert got_naive_reset == pytest.approx(expected)
+        _assert_clean_float(got_wall_clock, non_negative=True)
+
+        overflow_window = QuotaWindow(
+            label="5h",
+            remaining_percent=80.0,
+            resets_at=datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=2))),
+            window_minutes=300,
+        )
+        _assert_clean_float(
+            pricing.window_at_risk_usd("claude", "a@x", overflow_window, now=now_utc), non_negative=True
+        )
 
 
 class TestPoolMaskedAndSortKeys:

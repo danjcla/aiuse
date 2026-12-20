@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import numbers
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -76,7 +76,7 @@ def _finite_float(value: object) -> float | None:
         return None
     try:
         result = float(value)
-    except OverflowError:
+    except (OverflowError, ValueError, TypeError):
         return None
     if not math.isfinite(result):
         return None
@@ -123,8 +123,90 @@ def _as_mapping(value: object) -> Mapping[str, Any] | None:
     return value if isinstance(value, Mapping) else None
 
 
-def _copy_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: _copy_mapping(item) if isinstance(item, Mapping) else item for key, item in value.items()}
+_MAX_COPY_DEPTH = 32
+
+
+def _copy_mapping(
+    value: Mapping[str, Any],
+    *,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+) -> dict[str, Any]:
+    if _depth >= _MAX_COPY_DEPTH:
+        return {}
+    obj_id = id(value)
+    seen = set() if _seen is None else _seen
+    if obj_id in seen:
+        return {}
+    seen.add(obj_id)
+    try:
+        copied: dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(item, Mapping):
+                copied[key] = _copy_mapping(item, _seen=seen, _depth=_depth + 1)
+            else:
+                copied[key] = item
+        return copied
+    finally:
+        seen.remove(obj_id)
+
+
+def _sanitize_plan_entry(
+    entry: Mapping[str, Any],
+    *,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+) -> dict[str, Any]:
+    if _depth >= _MAX_COPY_DEPTH:
+        return {}
+    obj_id = id(entry)
+    seen = set() if _seen is None else _seen
+    if obj_id in seen:
+        return {}
+    seen.add(obj_id)
+    try:
+        sanitized: dict[str, Any] = {}
+        for key, value in entry.items():
+            if key == "monthly_price":
+                if not isinstance(value, bool) and isinstance(value, (int, float)):
+                    parsed = _finite_float(value)
+                    if parsed is not None:
+                        sanitized[key] = parsed
+            elif key == "value_multiplier":
+                if isinstance(value, Mapping):
+                    clean_mults: dict[Any, float] = {}
+                    for bucket, raw_mult in value.items():
+                        parsed_mult = _finite_float(raw_mult)
+                        if parsed_mult is not None:
+                            clean_mults[bucket] = parsed_mult
+                    sanitized[key] = clean_mults
+            elif key == "phases":
+                if isinstance(value, list):
+                    sanitized[key] = [
+                        _sanitize_plan_entry(phase, _seen=seen, _depth=_depth + 1)
+                        if isinstance(phase, Mapping)
+                        else phase
+                        for phase in value
+                    ]
+            elif isinstance(value, Mapping):
+                sanitized[key] = _sanitize_plan_entry(value, _seen=seen, _depth=_depth + 1)
+            else:
+                sanitized[key] = value
+        return sanitized
+    finally:
+        seen.remove(obj_id)
+
+
+def _sanitize_plans(plans: object) -> dict[str, Any]:
+    plans_map = _as_mapping(plans)
+    if plans_map is None:
+        return {}
+    seen = {id(plans_map)}
+    return {
+        key: _sanitize_plan_entry(value, _seen=seen, _depth=1)
+        for key, value in plans_map.items()
+        if isinstance(value, Mapping)
+    }
 
 
 def _ladder_coverage_key(provider: str, account: str | None, pool_id: str = "") -> tuple[str, str, str]:
@@ -370,8 +452,9 @@ class _Pricing:
         if not minutes or minutes <= 0:
             return 0.0
         safe_provider = _safe_str(provider)
+        safe_plans = _sanitize_plans(self.plans)
         price = _finite_float(
-            plan_monthly_price(self.plans, safe_provider, _safe_str(account) or None, reported_plan=reported_plan)
+            plan_monthly_price(safe_plans, safe_provider, _safe_str(account) or None, reported_plan=reported_plan)
         )
         if price is None:
             fallback = _finite_float(self.fallback_price)
@@ -380,7 +463,7 @@ class _Pricing:
             return 0.0
         waking = _finite_float(self.waking_hours)
         waking_hours = waking if waking is not None and 0.0 < waking <= 24.0 else float(_DEFAULT_WAKING_HOURS)
-        multiplier = _finite_float(window_value_multiplier(_plan_meta(safe_provider, self.plans), minutes))
+        multiplier = _finite_float(window_value_multiplier(_plan_meta(safe_provider, safe_plans), minutes))
         if multiplier is None:
             multiplier = 1.0
         elif multiplier <= 0.0:
@@ -460,7 +543,12 @@ class _Pricing:
         now_utc = _as_utc(now) if now is not None else utcnow()
         if now_utc is None:
             now_utc = utcnow()
-        pace = compute_pace(window, now=now_utc)
+        pace_window = window
+        if window.resets_at is not None:
+            resets_utc = _as_utc(window.resets_at)
+            if resets_utc is None or resets_utc != window.resets_at:
+                pace_window = replace(window, resets_at=resets_utc)
+        pace = compute_pace(pace_window, now=now_utc)
         waste = _gated_waste_fraction(pace, self.min_elapsed_fraction)
         return self.at_risk_usd(
             provider,
@@ -469,7 +557,7 @@ class _Pricing:
             window.window_minutes,
             window.label,
             waste,
-            window.days_until_reset(now_utc),
+            pace_window.days_until_reset(now_utc),
             reported_plan=reported_plan,
         )
 
