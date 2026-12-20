@@ -497,3 +497,400 @@ def test_carried_accounts_recovers_from_partial_when_latest_json_collected_at_is
     assert len(carried) == 1
     assert carried[0]["windows"][0]["used_percent"] == 75.0
     assert carried[0]["collected_at"] == t_partial.isoformat()
+
+
+# ── Batch 2 review follow-ups ([3.1]–[3.5]) ──────────────────────────────────
+
+
+def _agy_with_argon(at: datetime, *, source: str = "openusage_ai") -> AccountUsage:
+    return AccountUsage(
+        source=source,
+        provider="antigravity",
+        account="user@example.com",
+        collected_at=at,
+        billing_kind=BillingKind.SUBSCRIPTION_WINDOW,
+        windows=[
+            QuotaWindow(
+                label="Antigravity Gemini 5-hour",
+                used_percent=15.0,
+                remaining_percent=85.0,
+                window_minutes=300,
+                resets_at=at + timedelta(hours=4),
+            ),
+            QuotaWindow(
+                label="Gemini 4 Argon weekly",
+                used_percent=40.0,
+                remaining_percent=60.0,
+                window_minutes=10080,
+                resets_at=at + timedelta(days=5),
+            ),
+        ],
+    )
+
+
+def _openrouter_balance(at: datetime, *, balance: float = 12.5, source: str = "openrouter_api") -> AccountUsage:
+    return AccountUsage(
+        source=source,
+        provider="openrouter",
+        account="mgmt",
+        collected_at=at,
+        billing_kind=BillingKind.PREPAID_BALANCE,
+        balance_usd=balance,
+        windows=[],
+    )
+
+
+def test_source_collector_mappings_and_opt_in_openai_cost_defaults():
+    """[3.1] & [3.5]: openrouter_api/admin-api mappings, opt-in openai_cost default, and coverage parity."""
+    from aiuse.config import KNOWN_COLLECTOR_KEYS
+
+    for emitted, expected in (
+        ("openrouter_api", "openrouter"),
+        ("admin-api", "openai_cost"),
+        ("omp_models_yml", "omp_agent_db"),
+    ):
+        assert history.collector_for_source(emitted) == expected
+        assert expected in KNOWN_COLLECTOR_KEYS
+
+    # Partial config without openai_cost must respect openai_cost's opt-in False default.
+    partial_no_openai_cost = {"collectors": {"codexbar": {"enabled": False}}}
+    assert history.source_collector_enabled(partial_no_openai_cost, "openai_cost") is False
+    assert history.source_collector_enabled(partial_no_openai_cost, "admin-api") is False
+    assert history.source_collector_enabled({}, "openai_cost") is False
+    assert "pi" in history.disabled_providers_for_config(partial_no_openai_cost)
+
+    # Out-of-band `refresh-credits claude-api` writes source="admin-api" on omp, not openai_cost.
+    assert history.source_collector_enabled(partial_no_openai_cost, "admin-api", provider="omp") is True
+    assert history.source_allowed_for_provider(partial_no_openai_cost, "omp", "admin-api") is True
+    assert history.source_allowed_for_provider(partial_no_openai_cost, "pi", "admin-api") is False
+
+    # Enabling openai_cost enables admin-api for pi.
+    with_openai_cost = {"collectors": {"codexbar": {"enabled": False}, "openai_cost": {"enabled": True}}}
+    assert history.source_collector_enabled(with_openai_cost, "admin-api", provider="pi") is True
+    assert "pi" not in history.disabled_providers_for_config(with_openai_cost)
+
+    # Pinning to an emitted source alias (admin-api / openrouter_api) disables when its collector is off.
+    assert "pi" in history.disabled_providers_for_config(
+        {"usage_sources": {"pi": "admin-api"}, "collectors": {"openai_cost": {"enabled": False}}}
+    )
+    assert "openrouter" in history.disabled_providers_for_config(
+        {"usage_sources": {"openrouter": "openrouter_api"}, "collectors": {"openrouter": {"enabled": False}}}
+    )
+    assert (
+        history.source_collector_enabled({"collectors": {"openrouter": {"enabled": False}}}, "openrouter_api") is False
+    )
+
+    # [3.5]: PROVIDER_SOURCE_PRIORITY pairs (e.g. caut on cursor) and non-coverage providers under requested_providers.
+    cursor_only_caut = {
+        "collectors": {
+            "codexbar": {"enabled": False},
+            "openusage_ai": {"enabled": False},
+            "openusage_sh": {"enabled": False},
+            "tokscale": {"enabled": False},
+            "caam": {"enabled": False},
+            "hermes": {"enabled": False},
+            "caut": {"enabled": True},
+        }
+    }
+    assert "cursor" not in history.disabled_providers_for_config(cursor_only_caut)
+    scoped_disabled = history.disabled_providers_for_config({"collectors": {"codexbar": {"providers": "claude"}}})
+    assert "typesafe" in scoped_disabled
+
+
+def test_pinned_usage_source_unskips_conflicting_provider_and_never_carries_unpinned_source(tmp_path, monkeypatch):
+    """[3.2]: pinning [usage_sources] un-skips a provider whose prior row came from another source and blocks carry."""
+    snapdir = tmp_path / "snapshots"
+    monkeypatch.setattr(history, "snapshot_dir", lambda: snapdir)
+    monkeypatch.setattr(sampler, "state_path", lambda: tmp_path / "sampler-state.json")
+
+    now = utcnow().replace(microsecond=0)
+    t0 = now - timedelta(minutes=5)
+    cfg_t0: dict[str, Any] = {
+        "analysis": {"persist_snapshots": True, "learn_from_history": False},
+        "attribution": {"ledger": False},
+        "sampling": {"idle_interval": 120},
+    }
+    initial = Snapshot(
+        collected_at=t0,
+        accounts=[_agy_with_argon(t0, source="openusage_ai"), _claude(t0, 10.0)],
+        config_fingerprint=collection_policy_fingerprint(cfg_t0),
+    )
+    history.save_snapshot(initial, [], config=cfg_t0)
+    state_t0 = sampler.advance_state({}, initial, sampler.sampling_settings(cfg_t0), partial=False)
+    state_t0["last_sample_at"] = (now - timedelta(hours=2)).isoformat()
+    state_t0["last_full_at"] = (now - timedelta(hours=2)).isoformat()
+    sampler.save_state(state_t0)
+
+    cfg_pinned: dict[str, Any] = {
+        **cfg_t0,
+        "usage_sources": {"antigravity": "codexbar"},
+    }
+    # Direct carry check: unpinned openusage_ai row is rejected.
+    assert history._carried_accounts({"antigravity"}, now=now, max_age=14400.0, config=cfg_pinned) == []
+
+    # Even within antigravity's 900s provider_intervals window, decide() must NOT skip it
+    # because the previous source (openusage_ai) conflicts with the new codexbar pin.
+    decision = sampler.decide(state_t0, sampler.sampling_settings(cfg_pinned), now, config=cfg_pinned)
+    assert "antigravity" not in decision.skip_providers
+
+    seen_disabled: list[dict[str, Any]] = []
+
+    def fake_collect(cfg: dict[str, Any]) -> Snapshot:
+        seen_disabled.append(canonical_disabled_services(cfg))
+        return _runner_like_collect(
+            now,
+            [_agy_with_argon(now, source="codexbar"), _claude(now, 12.0)],
+        )(cfg)
+
+    assert sampler.run_sample(cfg_pinned, now=now, collect=fake_collect, quiet=True) == 0
+    assert seen_disabled == [{}]
+    latest = json.loads((snapdir / "latest.json").read_text(encoding="utf-8"))
+    assert snapshot_matches_policy(latest, cfg_pinned) is True
+    agy_rows = [a for a in latest["accounts"] if a["provider"] == "antigravity"]
+    assert len(agy_rows) == 1 and agy_rows[0]["source"] == "codexbar"
+    assert not agy_rows[0].get("carried_forward")
+
+
+def test_hidden_pools_applied_to_carried_rows_and_watch_serve_disk_reuse(tmp_path, monkeypatch):
+    """[3.2]: newly configured [hidden_pools] strips hidden windows from carried rows before re-stamping policy."""
+    snapdir = tmp_path / "snapshots"
+    monkeypatch.setattr(history, "snapshot_dir", lambda: snapdir)
+    monkeypatch.setattr(sampler, "state_path", lambda: tmp_path / "sampler-state.json")
+
+    now = utcnow().replace(microsecond=0)
+    t0 = now - timedelta(minutes=5)
+    cfg_t0: dict[str, Any] = {
+        "analysis": {"persist_snapshots": True, "learn_from_history": False},
+        "attribution": {"ledger": False},
+    }
+    initial = Snapshot(
+        collected_at=t0,
+        accounts=[_agy_with_argon(t0, source="codexbar"), _claude(t0, 10.0)],
+        config_fingerprint=collection_policy_fingerprint(cfg_t0),
+    )
+    history.save_snapshot(initial, [], config=cfg_t0)
+    state_t0 = sampler.advance_state({}, initial, sampler.sampling_settings(cfg_t0), partial=False)
+    state_t0["last_sample_at"] = (now - timedelta(hours=2)).isoformat()
+    state_t0["last_full_at"] = (now - timedelta(hours=2)).isoformat()
+    sampler.save_state(state_t0)
+
+    cfg_hidden: dict[str, Any] = {
+        **cfg_t0,
+        "hidden_pools": {"antigravity/gemini_argon": "hide argon"},
+    }
+    assert (
+        sampler.run_sample(
+            cfg_hidden,
+            now=now,
+            collect=_runner_like_collect(now, [_claude(now, 14.0)]),
+            quiet=True,
+        )
+        == 0
+    )
+
+    latest = json.loads((snapdir / "latest.json").read_text(encoding="utf-8"))
+    assert snapshot_matches_policy(latest, cfg_hidden) is True
+    assert latest["hidden_pools"] == {"antigravity/gemini_argon": "hide argon"}
+    (agy_row,) = [a for a in latest["accounts"] if a["provider"] == "antigravity"]
+    assert agy_row["carried_forward"] is True
+    assert [w["label"] for w in agy_row["windows"]] == ["Antigravity Gemini 5-hour"]
+    assert not any("argon" in line.lower() for line in latest["summary_lines"])
+
+    monkeypatch.setattr(watch, "run_collectors", lambda _c: pytest.fail("watch must reuse latest.json"))
+    watch_snap, _ = watch.collect_watch_frame(cfg_hidden, max_age=600)
+    (watch_agy,) = [a for a in watch_snap.accounts if a.provider == "antigravity"]
+    assert [w.label for w in watch_agy.windows] == ["Antigravity Gemini 5-hour"]
+    assert watch_snap.hidden_pools == {"antigravity/gemini_argon": "hide argon"}
+
+    monkeypatch.setattr(serve, "run_collectors", lambda _c: pytest.fail("serve must reuse latest.json"))
+    payload = serve._ServeState(config=cfg_hidden, max_age_seconds=600).get_payload(refresh=False)
+    assert payload["source"] == "cache"
+    (serve_agy,) = [a for a in payload["snapshot"]["accounts"] if a["provider"] == "antigravity"]
+    assert [w["label"] for w in serve_agy["windows"]] == ["Antigravity Gemini 5-hour"]
+
+
+@pytest.mark.parametrize(
+    "bad_latest",
+    [
+        {"collected_at": None, "accounts": []},
+        {"collected_at": "not-an-iso-date", "accounts": []},
+        {"collected_at": "2026-12-19T12:00:00+00:00", "accounts": 123},
+        {"collected_at": "2026-12-19T12:00:00+00:00", "accounts": "corrupt"},
+        {"collected_at": "2026-12-19T12:00:00+00:00", "accounts": [], "partial_providers": ["claude"]},
+        {"collected_at": "2026-12-19T12:00:00+00:00", "accounts": [], "complete": 0},
+    ],
+)
+def test_malformed_or_partial_latest_json_falls_back_to_recent_snapshot(tmp_path, monkeypatch, bad_latest):
+    """[3.3]: corrupt/partial latest.json returns None from load_latest_snapshot and falls back in watch/serve."""
+    snapdir = tmp_path / "snapshots"
+    monkeypatch.setattr(history, "snapshot_dir", lambda: snapdir)
+
+    now = utcnow().replace(microsecond=0)
+    config: dict[str, Any] = {"analysis": {"persist_snapshots": True, "learn_from_history": False}}
+    history.save_snapshot(
+        Snapshot(
+            collected_at=now,
+            accounts=[_claude(now, 15.0)],
+            config_fingerprint=collection_policy_fingerprint(config),
+        ),
+        [],
+        config=config,
+    )
+    patched = dict(bad_latest)
+    if patched.get("collected_at") == "2026-12-19T12:00:00+00:00":
+        patched["collected_at"] = now.isoformat()
+        patched["config_fingerprint"] = collection_policy_fingerprint(config)
+    (snapdir / "latest.json").write_text(json.dumps(patched), encoding="utf-8")
+
+    assert history.load_latest_snapshot() is None
+
+    monkeypatch.setattr(watch, "run_collectors", lambda _c: pytest.fail("watch must fall back to history file"))
+    watch_snap, _ = watch.collect_watch_frame(config, max_age=600)
+    assert [a.provider for a in watch_snap.accounts] == ["claude"]
+
+    monkeypatch.setattr(serve, "run_collectors", lambda _c: pytest.fail("serve must fall back to history file"))
+    payload = serve._ServeState(config=config, max_age_seconds=600).get_payload(refresh=False)
+    assert payload["source"] == "cache"
+    assert [a["provider"] for a in payload["snapshot"]["accounts"]] == ["claude"]
+
+
+@pytest.mark.parametrize("reason", ["stale", "policy_mismatch"])
+def test_stale_or_policy_mismatched_latest_json_falls_back_to_fresh_timestamped_snapshot(tmp_path, monkeypatch, reason):
+    """[3.3]: interrupted save leaving stale or old-policy latest.json falls back to fresh <ts>.json."""
+    snapdir = tmp_path / "snapshots"
+    monkeypatch.setattr(history, "snapshot_dir", lambda: snapdir)
+
+    now = utcnow().replace(microsecond=0)
+    old_cfg: dict[str, Any] = {
+        "analysis": {"persist_snapshots": True, "learn_from_history": False},
+        "disabled_services": {"hermes": "old"},
+    }
+    new_cfg: dict[str, Any] = {
+        "analysis": {"persist_snapshots": True, "learn_from_history": False},
+    }
+    old_at = now - timedelta(hours=2) if reason == "stale" else now - timedelta(minutes=1)
+    cfg_for_old = new_cfg if reason == "stale" else old_cfg
+    history.save_snapshot(
+        Snapshot(
+            collected_at=old_at,
+            accounts=[_claude(old_at, 5.0)],
+            disabled_services=canonical_disabled_services(cfg_for_old),
+            config_fingerprint=collection_policy_fingerprint(cfg_for_old),
+        ),
+        [],
+        config=cfg_for_old,
+    )
+    stale_latest_bytes = (snapdir / "latest.json").read_bytes()
+
+    # Write a fresh timestamped snapshot under new_cfg, then restore the stale/mismatched latest.json
+    # to simulate a crash between renaming <ts>.json and updating latest.json.
+    history.save_snapshot(
+        Snapshot(
+            collected_at=now,
+            accounts=[_claude(now, 42.0)],
+            config_fingerprint=collection_policy_fingerprint(new_cfg),
+        ),
+        [],
+        config=new_cfg,
+    )
+    (snapdir / "latest.json").write_bytes(stale_latest_bytes)
+    assert history.load_latest_snapshot() is not None
+
+    monkeypatch.setattr(watch, "run_collectors", lambda _c: pytest.fail("watch must fall back to fresh <ts>.json"))
+    watch_snap, _ = watch.collect_watch_frame(new_cfg, max_age=600)
+    assert [a.provider for a in watch_snap.accounts] == ["claude"]
+    assert watch_snap.accounts[0].windows[0].used_percent == 42.0
+
+    monkeypatch.setattr(serve, "run_collectors", lambda _c: pytest.fail("serve must fall back to fresh <ts>.json"))
+    payload = serve._ServeState(config=new_cfg, max_age_seconds=600).get_payload(refresh=False)
+    assert payload["source"] == "cache"
+    assert payload["snapshot"]["accounts"][0]["windows"][0]["used_percent"] == 42.0
+
+
+def test_disabling_active_collector_after_cadence_skip_unskips_and_fails_over_to_remaining_collector(
+    tmp_path, monkeypatch
+):
+    """[3.4]: disabling one collector of a multi-collector provider (windowed or balance-only) after a cadence
+    skip must not leave the provider in skip_providers; the remaining collector probes immediately."""
+    snapdir = tmp_path / "snapshots"
+    monkeypatch.setattr(history, "snapshot_dir", lambda: snapdir)
+    monkeypatch.setattr(sampler, "state_path", lambda: tmp_path / "sampler-state.json")
+
+    now = utcnow().replace(microsecond=0)
+    t0 = now - timedelta(minutes=10)
+    t1 = now - timedelta(minutes=5)
+    base_cfg: dict[str, Any] = {
+        "analysis": {"persist_snapshots": True, "learn_from_history": False},
+        "attribution": {"ledger": False},
+        "sampling": {
+            "idle_interval": 120,
+            "active_interval": 120,
+            "provider_intervals": {"opencode-go": 1800, "openrouter": 1800},
+        },
+    }
+
+    # T0: full sample collects opencode-go via native opencode_go and balance-only openrouter via openrouter_api.
+    assert (
+        sampler.run_sample(
+            base_cfg,
+            now=t0,
+            force=True,
+            collect=_runner_like_collect(
+                t0,
+                [_go(t0, 20.0, source="opencode_go"), _openrouter_balance(t0, balance=12.5), _claude(t0, 10.0)],
+            ),
+            quiet=True,
+        )
+        == 0
+    )
+
+    # T1: full sample cadence-skips both opencode-go and openrouter (preserving their last_sources/last_values).
+    seen_t1: list[dict[str, str]] = []
+
+    def collect_t1(cfg: dict[str, Any]) -> Snapshot:
+        seen_t1.append(canonical_disabled_services(cfg))
+        return _runner_like_collect(t1, [_claude(t1, 11.0)])(cfg)
+
+    assert sampler.run_sample(base_cfg, now=t1, collect=collect_t1, quiet=True) == 0
+    assert seen_t1 == [{"opencode-go": sampler.CADENCE_SKIP_REASON, "openrouter": sampler.CADENCE_SKIP_REASON}]
+    state_after_t1 = sampler.load_state()
+    assert state_after_t1["last_sources"]["opencode-go"] == ["opencode_go"]
+    assert state_after_t1["last_sources"]["openrouter"] == ["openrouter_api"]
+
+    # T2 (now): operator disables native opencode_go and openrouter collectors, leaving codexbar enabled.
+    failover_cfg: dict[str, Any] = {
+        **base_cfg,
+        "collectors": {
+            "opencode_go": {"enabled": False},
+            "openrouter": {"enabled": False},
+            "codexbar": {"enabled": True},
+        },
+    }
+    decision_t2 = sampler.decide(state_after_t1, sampler.sampling_settings(failover_cfg), now, config=failover_cfg)
+    assert decision_t2.action == "full"
+    assert "opencode-go" not in decision_t2.skip_providers
+    assert "openrouter" not in decision_t2.skip_providers
+
+    seen_t2: list[dict[str, str]] = []
+
+    def collect_t2(cfg: dict[str, Any]) -> Snapshot:
+        seen_t2.append(canonical_disabled_services(cfg))
+        return _runner_like_collect(
+            now,
+            [
+                _go(now, 33.0, source="codexbar"),
+                _openrouter_balance(now, balance=9.75, source="codexbar"),
+                _claude(now, 13.0),
+            ],
+        )(cfg)
+
+    assert sampler.run_sample(failover_cfg, now=now, collect=collect_t2, quiet=True) == 0
+    assert seen_t2 == [{}]
+
+    latest = json.loads((snapdir / "latest.json").read_text(encoding="utf-8"))
+    by_prov = {a["provider"]: a for a in latest["accounts"]}
+    assert set(by_prov) == {"claude", "opencode-go", "openrouter"}
+    assert by_prov["opencode-go"]["source"] == "codexbar"
+    assert by_prov["opencode-go"]["windows"][0]["used_percent"] == 33.0
+    assert by_prov["openrouter"]["source"] == "codexbar"
+    assert by_prov["openrouter"]["balance_usd"] == 9.75

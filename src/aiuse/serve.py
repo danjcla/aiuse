@@ -311,16 +311,24 @@ class _ServeState:
         self._reload_error = None
 
     def _from_disk_if_fresh(self) -> dict[str, Any] | None:
+        def usable(candidate: dict[str, Any] | None) -> bool:
+            return (
+                isinstance(candidate, dict)
+                and isinstance(candidate.get("accounts"), list)
+                and candidate.get("complete", True) is True
+                and "partial_providers" not in candidate
+                and _disk_row_age_ok(candidate, self.max_age_seconds)
+                and snapshot_matches_policy(candidate, self.config)
+            )
+
         row = load_latest_snapshot()
-        if row is None:
+        if not usable(row):
             rows = load_recent_snapshots(retention_days=90, max_count=1)
-            row = rows[0] if rows else None
-        if row is None:
-            return None
-        if not _disk_row_age_ok(row, self.max_age_seconds):
-            return None
-        if not snapshot_matches_policy(row, self.config):
-            return None
+            candidate = rows[0] if rows else None
+            if not usable(candidate):
+                return None
+            row = candidate
+        assert row is not None
         return _payload_from_disk_row(row, config=self.config)
 
     def _collect_live(self) -> dict[str, Any]:

@@ -164,7 +164,13 @@ def save_snapshot(
         filepath = path / f"{ts}-{n}.json"
         n += 1
     from aiuse.agent_notes import load_active_notes
-    from aiuse.analysis.selfdescribe import SCHEMA_VERSION, enrich_snapshot, pool_entries, summary_lines
+    from aiuse.analysis.selfdescribe import (
+        SCHEMA_VERSION,
+        apply_hidden_pools_dict,
+        enrich_snapshot,
+        pool_entries,
+        summary_lines,
+    )
 
     # Self-describing at rest: windows carry state/pool_family and accounts
     # carry usable_now/binding_window/available_at, so even a naive reader of
@@ -190,15 +196,19 @@ def save_snapshot(
         credit_overrides = load_overrides(config)
 
     raw_snapshot = snapshot.to_dict()
+    carried_hidden: dict[str, str] = {}
     if carry_providers and not partial:
-        raw_snapshot["accounts"].extend(
-            _carried_accounts(
-                set(carry_providers),
-                now=snapshot.collected_at,
-                max_age=carry_max_age_seconds,
-                config=config,
-            )
+        carried_rows, carried_hidden = _carried_accounts_with_hidden(
+            set(carry_providers),
+            now=snapshot.collected_at,
+            max_age=carry_max_age_seconds,
+            config=config,
         )
+        raw_snapshot["accounts"].extend(carried_rows)
+    prior_hidden = dict(raw_snapshot.get("hidden_pools") or {})
+    newly_hidden = apply_hidden_pools_dict(raw_snapshot, dict(config))
+    if prior_hidden or carried_hidden or newly_hidden:
+        raw_snapshot["hidden_pools"] = {**prior_hidden, **carried_hidden, **newly_hidden}
     enrich_now = utcnow()
     snap_dict = enrich_snapshot(
         raw_snapshot,
@@ -227,6 +237,7 @@ def save_snapshot(
         "alerts": [a.to_dict() for a in alerts],
         "collector_errors": snapshot.collector_errors,
         "disabled_services": snap_dict.get("disabled_services", {}),
+        "hidden_pools": snap_dict.get("hidden_pools", {}),
         "config_fingerprint": snap_dict.get("config_fingerprint"),
         "summary_lines": snap_dict["summary_lines"],
         "semantics": snap_dict["semantics"],
@@ -240,6 +251,7 @@ def save_snapshot(
             "cross_checks": snap_dict.get("cross_checks", []),
             "collector_errors": snap_dict.get("collector_errors", []),
             "disabled_services": snap_dict.get("disabled_services", {}),
+            "hidden_pools": snap_dict.get("hidden_pools", {}),
             "config_fingerprint": snap_dict.get("config_fingerprint"),
         },
     }
@@ -299,50 +311,94 @@ def save_snapshot(
     return filepath
 
 
+# AccountUsage.source values that differ from their [collectors.<key>] config key.
+# Every other collector emits AccountUsage(source=<collector_key>).
 _SOURCE_TO_COLLECTOR: dict[str, str] = {
     "omp_models_yml": "omp_agent_db",
+    "openrouter_api": "openrouter",
+    "admin-api": "openai_cost",
 }
 
 
-def source_collector_enabled(config: Mapping[str, Any] | None, source: str | None) -> bool:
+def collector_for_source(source: str) -> str:
+    """Canonical ``[collectors.<key>]`` name for an emitted ``AccountUsage.source``."""
+    return _SOURCE_TO_COLLECTOR.get(source, source)
+
+
+def source_collector_enabled(
+    config: Mapping[str, Any] | None,
+    source: str | None,
+    *,
+    provider: str | None = None,
+) -> bool:
     """Whether the collector that emitted ``source`` is enabled in ``config``."""
     if not source or not isinstance(config, Mapping):
+        return True
+    # Out-of-band `aiuse refresh-credits claude-api` writes source="admin-api" for
+    # omp via credit-readings.json, independent of `[collectors.openai_cost]`.
+    if provider is not None and canonical_provider(provider) == "omp" and source == "admin-api":
         return True
     from aiuse.config import KNOWN_COLLECTOR_KEYS
 
     collector = _SOURCE_TO_COLLECTOR.get(source, source)
     if collector not in KNOWN_COLLECTOR_KEYS:
         return True
+    default_enabled = collector != "openai_cost"
     collectors_cfg = config.get("collectors")
     if not isinstance(collectors_cfg, Mapping):
-        return True
+        return default_enabled
     section = collectors_cfg.get(collector)
     if section is None:
-        return True
+        return default_enabled
     if isinstance(section, bool):
         return section
     if isinstance(section, Mapping):
+        if collector == "openai_cost":
+            return section.get("enabled") is True
         return bool(section.get("enabled", True))
-    return True
+    return default_enabled
+
+
+def source_allowed_for_provider(
+    config: Mapping[str, Any] | None,
+    provider: str | None,
+    source: str | None,
+) -> bool:
+    """Whether ``source`` is both collector-enabled and compatible with ``[usage_sources]`` for ``provider``."""
+    if not source_collector_enabled(config, source, provider=provider):
+        return False
+    if not provider or not source or not isinstance(config, Mapping):
+        return True
+    from aiuse.usage_sources import pinned_usage_source
+
+    raw_pins = config.get("usage_sources")
+    pins = dict(raw_pins) if isinstance(raw_pins, Mapping) else None
+    pin = pinned_usage_source(pins, provider)
+    if pin is None:
+        return True
+    return source == pin or _SOURCE_TO_COLLECTOR.get(source, source) == _SOURCE_TO_COLLECTOR.get(pin, pin)
 
 
 def disabled_providers_for_config(config: Mapping[str, Any] | None) -> set[str]:
     """Canonical providers switched off in ``config`` (``[disabled_services]``, selection, or disabled collectors)."""
     if not isinstance(config, Mapping):
         return set()
+    from aiuse.collectors.runner import PROVIDER_SOURCE_PRIORITY
     from aiuse.config import (
         KNOWN_COLLECTOR_KEYS,
         SINGLE_PROVIDER_COLLECTORS,
         canonical_disabled_services,
         requested_providers,
     )
-    from aiuse.provider_select import blocked_providers
-    from aiuse.usage_sources import QUOTA_COVERAGE, pinned_usage_source
+    from aiuse.provider_select import blocked_providers, known_providers
+    from aiuse.usage_sources import ACP_SOURCE, QUOTA_COVERAGE, pinned_usage_source
 
     cfg_dict = dict(config)
     disabled = set(canonical_disabled_services(cfg_dict))
     disabled.update(blocked_providers(cfg_dict))
     requested = requested_providers(cfg_dict)
+    if requested is not None:
+        disabled.update(p for p in known_providers(cfg_dict) if p not in requested)
 
     coverage: dict[str, tuple[str, ...]] = {
         **QUOTA_COVERAGE,
@@ -350,25 +406,113 @@ def disabled_providers_for_config(config: Mapping[str, Any] | None) -> set[str]:
         "pi": ("codexbar", "openai_cost"),
         "bedrock": ("codexbar",),
     }
+    for prov, prio_sources in PROVIDER_SOURCE_PRIORITY.items():
+        canon = canonical_provider(prov)
+        merged = list(coverage.get(canon, ()))
+        for src in prio_sources:
+            if src != ACP_SOURCE and src not in merged:
+                merged.append(src)
+        if merged:
+            coverage[canon] = tuple(merged)
     for collector, prov in SINGLE_PROVIDER_COLLECTORS.items():
         canon = canonical_provider(prov)
         if canon not in coverage:
             coverage[canon] = (collector,)
 
     raw_pins = cfg_dict.get("usage_sources")
-    pins = raw_pins if isinstance(raw_pins, dict) else None
+    pins = dict(raw_pins) if isinstance(raw_pins, Mapping) else None
     for prov, sources in coverage.items():
         if requested is not None and prov not in requested:
             disabled.add(prov)
             continue
         pin = pinned_usage_source(pins, prov)
         if pin is not None:
-            if pin in KNOWN_COLLECTOR_KEYS and not source_collector_enabled(cfg_dict, pin):
+            pin_collector = _SOURCE_TO_COLLECTOR.get(pin, pin)
+            if pin_collector in KNOWN_COLLECTOR_KEYS and not source_collector_enabled(cfg_dict, pin, provider=prov):
                 disabled.add(prov)
             continue
-        if sources and not any(source_collector_enabled(cfg_dict, src) for src in sources):
+        if sources and not any(source_collector_enabled(cfg_dict, src, provider=prov) for src in sources):
             disabled.add(prov)
     return disabled
+
+
+def _carried_accounts_with_hidden(
+    providers: set[str],
+    *,
+    now: datetime,
+    max_age: float,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Return ``(carried_rows, hidden_pools)`` for a full sample that skipped ``providers``."""
+    previous = _read_snapshot_file(snapshot_dir() / "latest.json")
+    if not previous:
+        return [], {}
+    from aiuse.analysis.selfdescribe import apply_hidden_pools_dict
+    from aiuse.config import requested_providers
+
+    disabled = disabled_providers_for_config(config)
+    requested = requested_providers(dict(config)) if isinstance(config, Mapping) else None
+    wanted = {
+        canon
+        for p in providers
+        if (canon := canonical_provider(p)) not in disabled
+        and (requested is None or canon in requested)
+        and blocked_reason(config, canon) is None
+    }
+    if not wanted:
+        return [], {}
+    newest: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
+
+    def consider(account: Any, fallback: Any, *, burst: bool) -> None:
+        if not isinstance(account, dict):
+            return
+        provider = canonical_provider(str(account.get("provider") or ""))
+        if provider not in wanted or (burst and (account.get("error") or not account.get("windows"))):
+            return
+        if not source_allowed_for_provider(config, provider, str(account.get("source") or "")):
+            return
+        read_at = parse_dt(account.get("collected_at") or fallback)
+        if read_at is None or read_at > now:
+            return
+        # The star on a Go account is a display marker for the active key.
+        key = (provider, account_key(str(account.get("account") or "")).removeprefix("*").lstrip())
+        if key in newest and newest[key][0] >= read_at:
+            return
+        newest[key] = (read_at, account)
+
+    raw_prev_accounts = previous.get("accounts")
+    for account in raw_prev_accounts if isinstance(raw_prev_accounts, list) else []:
+        consider(account, previous.get("collected_at"), burst=False)
+    from aiuse.ledger import load_json_range  # ledger imports this module
+
+    cutoff = now - timedelta(seconds=max_age)
+    times = [read_at for read_at, _ in newest.values()]
+    if (prev_collected := parse_dt(previous.get("collected_at"))) and prev_collected <= now:
+        times.append(prev_collected)
+    since = max(cutoff, min(times)) if times else cutoff
+    try:
+        partials = load_json_range(partial_sample_dir(), since, now)
+    except OSError:
+        partials = []
+    for sample in partials:
+        raw_sample_accounts = sample.get("accounts")
+        for account in raw_sample_accounts if isinstance(raw_sample_accounts, list) else []:
+            consider(account, sample.get("collected_at"), burst=True)
+
+    out: list[dict[str, Any]] = []
+    for read_at, account in newest.values():
+        if (now - read_at).total_seconds() > max_age:
+            continue
+        row = copy.deepcopy(account)
+        row["collected_at"] = read_at.isoformat()
+        row["carried_forward"] = True
+        out.append(row)
+    hidden: dict[str, str] = {}
+    if out and isinstance(config, Mapping):
+        filtered = {"accounts": out}
+        hidden = apply_hidden_pools_dict(filtered, dict(config))
+        out = filtered["accounts"]
+    return out, hidden
 
 
 def _carried_accounts(
@@ -384,73 +528,20 @@ def _carried_accounts(
     of the same account from the partial samples since then: a 12:12 burst
     reading of exhaustion must not be replaced by the 12:00 full reading.
     """
-    previous = _read_snapshot_file(snapshot_dir() / "latest.json")
-    if not previous:
-        return []
-    from aiuse.config import requested_providers
-
-    disabled = disabled_providers_for_config(config)
-    requested = requested_providers(dict(config)) if isinstance(config, Mapping) else None
-    wanted = {
-        canon
-        for p in providers
-        if (canon := canonical_provider(p)) not in disabled
-        and (requested is None or canon in requested)
-        and blocked_reason(config, canon) is None
-    }
-    if not wanted:
-        return []
-    newest: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
-
-    def consider(account: Any, fallback: Any, *, burst: bool) -> None:
-        if not isinstance(account, dict):
-            return
-        provider = canonical_provider(str(account.get("provider") or ""))
-        if provider not in wanted or (burst and (account.get("error") or not account.get("windows"))):
-            return
-        if not source_collector_enabled(config, str(account.get("source") or "")):
-            return
-        read_at = parse_dt(account.get("collected_at") or fallback)
-        if read_at is None or read_at > now:
-            return
-        # The star on a Go account is a display marker for the active key.
-        key = (provider, account_key(str(account.get("account") or "")).removeprefix("*").lstrip())
-        if key in newest and newest[key][0] >= read_at:
-            return
-        newest[key] = (read_at, account)
-
-    for account in previous.get("accounts") or []:
-        consider(account, previous.get("collected_at"), burst=False)
-    from aiuse.ledger import load_json_range  # ledger imports this module
-
-    cutoff = now - timedelta(seconds=max_age)
-    times = [read_at for read_at, _ in newest.values()]
-    if (prev_collected := parse_dt(previous.get("collected_at"))) and prev_collected <= now:
-        times.append(prev_collected)
-    since = max(cutoff, min(times)) if times else cutoff
-    try:
-        partials = load_json_range(partial_sample_dir(), since, now)
-    except OSError:
-        partials = []
-    for sample in partials:
-        for account in sample.get("accounts") or []:
-            consider(account, sample.get("collected_at"), burst=True)
-
-    out: list[dict[str, Any]] = []
-    for read_at, account in newest.values():
-        if (now - read_at).total_seconds() > max_age:
-            continue
-        row = copy.deepcopy(account)
-        row["collected_at"] = read_at.isoformat()
-        row["carried_forward"] = True
-        out.append(row)
-    return out
+    rows, _hidden = _carried_accounts_with_hidden(providers, now=now, max_age=max_age, config=config)
+    return rows
 
 
 def load_latest_snapshot() -> dict[str, Any] | None:
-    """Return ``latest.json`` when present, readable, and a complete snapshot dict."""
+    """Return ``latest.json`` when present, readable, and a structurally valid complete snapshot."""
     data = _read_snapshot_file(snapshot_dir() / "latest.json")
-    if data is None or data.get("complete") is False:
+    if (
+        data is None
+        or data.get("complete", True) is not True
+        or "partial_providers" in data
+        or not isinstance(data.get("accounts"), list)
+        or parse_dt(data.get("collected_at")) is None
+    ):
         return None
     return data
 

@@ -209,7 +209,7 @@ def decide(
         if isinstance(h, dict)
         and h.get("provider")
         and not is_disabled(str(h["provider"]))
-        and history.source_collector_enabled(config, h.get("source"))
+        and history.source_allowed_for_provider(config, str(h["provider"]), h.get("source"))
     ]
     full_due = (now - last_full).total_seconds() >= float(settings["active_interval"]) - _SLACK_SECONDS
     if tier == "burst" and hot and not full_due:
@@ -237,12 +237,28 @@ def decide(
                 last_sources_by_prov.setdefault(canonical_provider(str(entry["provider"])), set()).add(
                     str(entry["source"])
                 )
+    raw_last_sources = state.get("last_sources")
+    if isinstance(raw_last_sources, Mapping):
+        for prov_key, srcs in raw_last_sources.items():
+            if isinstance(srcs, (list, tuple, set, frozenset)):
+                canon = canonical_provider(str(prov_key))
+                for src in srcs:
+                    if isinstance(src, str) and src:
+                        last_sources_by_prov.setdefault(canon, set()).add(src)
 
     skip_providers: list[str] = []
     tracked: set[str] = set()
     raw_pstate = state.get("provider_state")
     if isinstance(raw_pstate, Mapping):
-        tracked.update(canonical_provider(str(k)) for k in raw_pstate)
+        for prov_key, pentry in raw_pstate.items():
+            canon = canonical_provider(str(prov_key))
+            tracked.add(canon)
+            if isinstance(pentry, Mapping):
+                psrcs = pentry.get("last_sources")
+                if isinstance(psrcs, (list, tuple, set, frozenset)):
+                    for src in psrcs:
+                        if isinstance(src, str) and src:
+                            last_sources_by_prov.setdefault(canon, set()).add(src)
     raw_intervals = settings.get("provider_intervals")
     if isinstance(raw_intervals, Mapping):
         tracked.update(canonical_provider(str(k)) for k in raw_intervals)
@@ -250,7 +266,7 @@ def decide(
         if is_disabled(prov):
             continue
         prev_sources = last_sources_by_prov.get(prov)
-        if prev_sources and not any(history.source_collector_enabled(config, src) for src in prev_sources):
+        if prev_sources and not all(history.source_allowed_for_provider(config, prov, src) for src in prev_sources):
             continue
         due, _wait = provider_due(prov, interval, state, settings, now)
         if not due:
@@ -398,11 +414,18 @@ def advance_state(
         if isinstance(raw_pstate, dict)
         else {}
     )
-    providers_with_data = {
-        canonical_provider(account.provider)
-        for account in snapshot.accounts
-        if any(w.used_percent is not None for w in account.windows)
-    }
+
+    def _has_data(account: Any) -> bool:
+        if any(w.used_percent is not None or w.remaining_percent is not None for w in account.windows):
+            return True
+        if account.error:
+            return False
+        if account.balance_usd is not None or account.credits_remaining is not None:
+            return True
+        uc = account.usage_credits
+        return uc is not None and (uc.used is not None or uc.remaining is not None)
+
+    providers_with_data = {canonical_provider(account.provider) for account in snapshot.accounts if _has_data(account)}
     skipped = {canonical_provider(p) for p in (skip_providers or [])}
     disabled = {canonical_provider(p) for p in snapshot.disabled_services}
     if disabled_providers:
@@ -428,6 +451,43 @@ def advance_state(
             entry["empty_probes"] = int(entry.get("empty_probes") or 0) + 1
         provider_state[prov] = entry
 
+    sources_by_provider: dict[str, set[str]] = {}
+    for account in snapshot.accounts:
+        if account.provider and account.source:
+            sources_by_provider.setdefault(canonical_provider(account.provider), set()).add(str(account.source))
+    raw_prev_sources = state.get("last_sources")
+    prev_sources_map: dict[str, list[str]] = (
+        {
+            canonical_provider(str(k)): [str(s) for s in v if isinstance(s, str) and s]
+            for k, v in raw_prev_sources.items()
+            if isinstance(v, (list, tuple, set, frozenset))
+        }
+        if isinstance(raw_prev_sources, Mapping)
+        else {}
+    )
+    if partial:
+        next_last_sources = dict(prev_sources_map)
+        for prov in sampled:
+            if prov in sources_by_provider:
+                next_last_sources[prov] = sorted(sources_by_provider[prov])
+            else:
+                next_last_sources.pop(prov, None)
+        for prov, srcs in sources_by_provider.items():
+            next_last_sources[prov] = sorted(srcs)
+        merged_last_values = {**previous, **current}
+        merged_history = trail
+    else:
+        next_last_sources = {prov: srcs for prov, srcs in prev_sources_map.items() if prov in skipped and srcs}
+        for prov, srcs in sources_by_provider.items():
+            next_last_sources[prov] = sorted(srcs)
+        skipped_last_values = {
+            k: v
+            for k, v in previous.items()
+            if isinstance(v, Mapping) and canonical_provider(str(v.get("provider") or "")) in skipped
+        }
+        merged_last_values = {**skipped_last_values, **current}
+        merged_history = {k: v for k, v in trail.items() if k in merged_last_values}
+
     new_state = dict(state)
     new_state.update(
         {
@@ -437,9 +497,11 @@ def advance_state(
             # Stay on the providers that were burning until the tier steps down.
             "hot": list(hot.values()) or (state.get("hot") or [] if tier == "burst" else []),
             "moved": moved,
-            # A partial sample only refreshes the windows it collected.
-            "last_values": {**previous, **current} if partial else current,
-            "history": trail if partial else {k: v for k, v in trail.items() if k in current},
+            # A partial sample only refreshes the windows it collected; a full sample
+            # preserves cadence-skipped providers so collector/pin changes un-skip them.
+            "last_values": merged_last_values,
+            "last_sources": next_last_sources,
+            "history": merged_history,
             "provider_state": provider_state,
         }
     )
@@ -471,14 +533,14 @@ def partial_config(
     codexbar_enabled: Callable[[], list[str | None] | None] | None = None,
 ) -> dict[str, Any]:
     """A copy of ``config`` that collects only the sources behind ``hot`` providers."""
-    sources = {h["source"] for h in hot if h.get("source")}
+    sources = {history.collector_for_source(h["source"]) for h in hot if h.get("source")}
     providers = {canonical_provider(h["provider"]) for h in hot}
     cfg = copy.deepcopy(config)
     collectors = cfg.setdefault("collectors", {})
     for name in KNOWN_COLLECTOR_KEYS:
         entry = collectors.get(name)
         entry = dict(entry) if isinstance(entry, dict) else {}
-        entry["enabled"] = name in sources and bool(entry.get("enabled", True) if name in collectors else True)
+        entry["enabled"] = name in sources and history.source_collector_enabled(config, name)
         collectors[name] = entry
     if collectors.get("codexbar", {}).get("enabled"):
         # CodexBar spells some providers its own way (opencodego); ask it which
@@ -552,6 +614,36 @@ def collect_with_ledger(
     return snapshot, sample, error
 
 
+def _backfill_last_sources_from_latest(state: dict[str, Any]) -> dict[str, Any]:
+    """Populate missing ``last_sources`` from ``latest.json`` for pre-upgrade state files."""
+    latest = history.load_latest_snapshot()
+    if not latest:
+        return state
+    known: set[str] = set()
+    raw_ls = state.get("last_sources")
+    if isinstance(raw_ls, Mapping):
+        known.update(canonical_provider(str(k)) for k, v in raw_ls.items() if v)
+    raw_lv = state.get("last_values")
+    if isinstance(raw_lv, Mapping):
+        for entry in raw_lv.values():
+            if isinstance(entry, Mapping) and entry.get("provider") and entry.get("source"):
+                known.add(canonical_provider(str(entry["provider"])))
+    disk_sources: dict[str, set[str]] = {}
+    for account in latest.get("accounts") or []:
+        if not isinstance(account, Mapping):
+            continue
+        prov = canonical_provider(str(account.get("provider") or ""))
+        src = str(account.get("source") or "")
+        if prov and src and prov not in known:
+            disk_sources.setdefault(prov, set()).add(src)
+    if not disk_sources:
+        return state
+    merged_ls = dict(raw_ls) if isinstance(raw_ls, Mapping) else {}
+    for prov, srcs in disk_sources.items():
+        merged_ls[prov] = sorted(srcs)
+    return {**state, "last_sources": merged_ls}
+
+
 def run_sample(
     config: dict[str, Any],
     *,
@@ -568,7 +660,7 @@ def run_sample(
     out = stdout or sys.stdout
     collect = collect or run_collectors
     settings = sampling_settings(config)
-    state = load_state()
+    state = _backfill_last_sources_from_latest(load_state())
     decision = decide(state, settings, now or utcnow(), force=force, config=config)
     if decision.action == "skip":
         # Said only to a person: a scheduler firing every few minutes would

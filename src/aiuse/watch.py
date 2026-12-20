@@ -171,25 +171,46 @@ def _apply_operator_gates_to_snapshot(snapshot: Snapshot, config: dict[str, Any]
     return applied
 
 
+def _usable_disk_row(row: dict[str, Any] | None, max_age: float, config: dict[str, Any]) -> bool:
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get("accounts"), list)
+        and row.get("complete", True) is True
+        and "partial_providers" not in row
+        and _disk_row_age_ok(row, max_age)
+        and snapshot_matches_policy(row, config)
+    )
+
+
 def _frame_from_disk(max_age: float, config: dict[str, Any]) -> tuple[Snapshot, list[UseOrLoseAlert]] | None:
     """The newest full snapshot on disk, if it is younger than ``max_age`` seconds."""
+    from aiuse.analysis.selfdescribe import apply_hidden_pools_dict
+    from aiuse.collectors.runner import _apply_hidden_pools
+
     row = load_latest_snapshot()
-    if row is None:
+    if not _usable_disk_row(row, max_age, config):
+        # A snapshot collected under an older disable list or collector switch
+        # (or a stale/corrupt latest.json after an interrupted save) is not
+        # reusable; fall back to the newest timestamped snapshot if it matches.
         rows = load_recent_snapshots(max_count=1)
-        row = rows[0] if rows else None
-    if row is None or not _disk_row_age_ok(row, max_age):
-        return None
-    # A snapshot collected under an older disable list or collector switch is
-    # not reusable, however young it is. That is how a long-lived watch kept
-    # writing agy out of latest.json after config.toml had enabled it.
-    if not snapshot_matches_policy(row, config):
-        return None
-    snapshot = _snapshot_from_accounts_dict(row)
+        candidate = rows[0] if rows else None
+        if not _usable_disk_row(candidate, max_age, config):
+            return None
+        row = candidate
+    assert row is not None
+    row_copy = {**row, "accounts": list(row.get("accounts") or [])}
+    hidden_from_row = apply_hidden_pools_dict(row_copy, config)
+    snapshot = _snapshot_from_accounts_dict(row_copy)
     burst_applied = _overlay_burst_samples(snapshot)
+    hidden_from_burst = _apply_hidden_pools(snapshot.accounts, config) if burst_applied else {}
+    raw_hidden = row.get("hidden_pools")
+    stored_hidden = {str(k): str(v) for k, v in raw_hidden.items()} if isinstance(raw_hidden, dict) else {}
+    snapshot.hidden_pools = {**stored_hidden, **hidden_from_row, **hidden_from_burst}
+    hidden_applied = bool(hidden_from_row or hidden_from_burst)
     overrides_applied = apply_credit_overrides_to_snapshot(snapshot, config)
     gate_applied = apply_shared_rate_gate_to_snapshot(snapshot)
     operator_gate_applied = _apply_operator_gates_to_snapshot(snapshot, config)
-    if burst_applied or overrides_applied or gate_applied or operator_gate_applied:
+    if burst_applied or hidden_applied or overrides_applied or gate_applied or operator_gate_applied:
         # The stored alerts describe the older readings; re-derive them.
         alerts = analyze_use_or_lose(snapshot, config)
         alerts.extend(maybe_local_runtime_alerts(snapshot, config=config))
