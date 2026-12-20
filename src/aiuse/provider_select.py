@@ -37,7 +37,7 @@ def split_patterns(values: Any) -> list[str]:
         return []
     if isinstance(values, str):
         values = (values,)
-    elif isinstance(values, (bytes, Mapping)) or not isinstance(values, Iterable):
+    elif isinstance(values, (bytes, bytearray, memoryview, Mapping)) or not isinstance(values, Iterable):
         return []
     patterns: list[str] = []
     for value in values:
@@ -51,7 +51,7 @@ def split_patterns(values: Any) -> list[str]:
 def _coerce_pattern_list(raw: Any) -> list[str]:
     if not isinstance(raw, (list, tuple, set, frozenset)):
         return []
-    return [str(p) for p in raw if not isinstance(p, bool) and p is not None and str(p).strip()]
+    return [p for p in raw if isinstance(p, str) and p.strip()]
 
 
 def _names(provider: str) -> set[str]:

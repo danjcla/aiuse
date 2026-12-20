@@ -209,6 +209,8 @@ def test_split_patterns_handles_bare_strings_and_rejects_invalid_types():
     assert split_patterns(None) == []
     assert split_patterns("claude,codex") == ["claude", "codex"]
     assert split_patterns(b"claude,codex") == []
+    assert split_patterns(bytearray(b"ab")) == []
+    assert split_patterns(memoryview(b"ab")) == []
     assert split_patterns({"claude": 1}) == []
     assert split_patterns(123) == []
 
@@ -246,6 +248,10 @@ def test_get_selection_rejects_non_mapping_config(config):
         (
             {"include": ["claude", True, False, None, "   ", "codex"], "exclude": ("grok", None)},
             (["claude", "codex"], ["grok"]),
+        ),
+        (
+            {"include": [b"codex", {"a": 1}, 123, "claude"], "exclude": ()},
+            (["claude"], []),
         ),
         ("invalid", ([], [])),
     ],
