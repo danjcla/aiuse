@@ -80,6 +80,13 @@ def _month_start(now: datetime) -> datetime:
     return _as_utc(now).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 
+def _safe_month_start_iso(now: datetime) -> str | None:
+    try:
+        return _month_start(now).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _current_observation(start: Any, observed: Any, now: datetime) -> datetime | None:
     try:
         now_utc = _as_utc(now)
@@ -105,16 +112,18 @@ def _budget_fields(
     account: Any,
     now: datetime,
 ) -> dict[str, Any]:
+    period_start = _safe_month_start_iso(now)
     result: dict[str, Any] = {
         "budget_usd": limit,
         "consumed_usd": None,
         "budget_remaining_usd": None,
         "budget_basis": "config",
-        "budget_period_start": _month_start(now).isoformat(),
+        "budget_period_start": period_start,
         "budget_observed_at": None,
     }
     if (
-        not isinstance(account, str)
+        period_start is None
+        or not isinstance(account, str)
         or not account.strip()
         or counter.get("account") != account
         or counter.get("provider") != provider
@@ -196,7 +205,7 @@ def pool_budget(account: Any, family: str, now: datetime) -> dict[str, Any]:
             consumed_usd=None,
             budget_remaining_usd=None,
             budget_basis="config",
-            budget_period_start=_month_start(now).isoformat(),
+            budget_period_start=_safe_month_start_iso(now),
             budget_observed_at=None,
         )
     return budget

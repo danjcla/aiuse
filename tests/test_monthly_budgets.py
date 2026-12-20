@@ -274,6 +274,49 @@ def test_current_observation_handles_parsed_datetime_overflow(monkeypatch, extre
     assert monthly_budgets._current_observation("start", "observed", NOW) is None
 
 
+@pytest.mark.parametrize(
+    "extreme",
+    [
+        datetime.min.replace(tzinfo=timezone(timedelta(hours=1))),
+        datetime.max.replace(tzinfo=timezone(timedelta(hours=-1))),
+    ],
+)
+def test_budget_fields_and_pool_budget_handle_extreme_datetime_overflow(tmp_path, extreme):
+    counter = {
+        "provider": "codex",
+        "pool_family": "openai_api",
+        "account": "example-account",
+        "currency": "USD",
+        "complete": True,
+        "period_start": NOW.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat(),
+        "observed_at": NOW.isoformat(),
+        "consumed_usd": 12.5,
+    }
+    expected = {
+        "budget_usd": 25.0,
+        "consumed_usd": None,
+        "budget_remaining_usd": None,
+        "budget_basis": "config",
+        "budget_period_start": None,
+        "budget_observed_at": None,
+    }
+    assert monthly_budgets._budget_fields(25.0, counter, "codex", "openai_api", "example-account", extreme) == expected
+
+    counter_path = tmp_path / "counter.json"
+    _write_counter(counter_path, now=NOW)
+    account = {
+        "provider": "codex",
+        "account": "example-account",
+        "windows": [{"pool_family": "openai_api", "used_percent": 40}],
+    }
+    monthly_budgets.apply_monthly_budgets([account], _config(counter_path), now=NOW)
+    assert account["budget_by_pool_family"]["openai_api"]["budget_basis"] == "caller_counter"
+    assert monthly_budgets.pool_budget(account, "openai_api", extreme) == expected
+
+    monthly_budgets.apply_monthly_budgets([account], _config(counter_path), now=extreme)
+    assert account["budget_by_pool_family"]["openai_api"] == expected
+
+
 @pytest.mark.parametrize("bad_config", [None, 123, "bad", ["bad"]])
 def test_apply_monthly_budgets_guards_non_mapping_config_and_non_dict_accounts(bad_config):
     account = {"provider": "codex", "account": "example-account", "budget_by_pool_family": {"default": {}}}
