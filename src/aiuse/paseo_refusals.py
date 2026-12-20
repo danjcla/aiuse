@@ -155,7 +155,7 @@ def _coerce_path_str(raw: str) -> Path | None:
     if stripped_left.startswith("~") and raw != stripped_left:
         return None
     if raw == "~" or raw.startswith(("~/", "~\\")):
-        if not os.environ.get("HOME"):
+        if not os.environ.get("HOME", "").strip():
             return None
     try:
         path = Path(raw).expanduser()
@@ -216,6 +216,8 @@ def refusal_target(provider: str, model: str | None) -> tuple[str, str | None]:
 
 def paseo_agents_dir() -> Path:
     """The Paseo daemon's per-agent state files (read-only for this module)."""
+    if "HOME" in os.environ and not os.environ["HOME"].strip():
+        raise RuntimeError("Could not determine home directory")
     return Path.home() / ".paseo" / "agents"
 
 
@@ -262,6 +264,19 @@ def parse_zai_usage_limit(text: str) -> tuple[str, datetime] | None:
     return family, reset
 
 
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _read_json_regular(path: Path) -> tuple[str, dict[str, Any] | None]:
     """Read a bounded regular JSON object file without following symlinks."""
     flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
@@ -296,7 +311,11 @@ def _read_json_regular(path: Path) -> tuple[str, dict[str, Any] | None]:
         except OSError:
             pass
     try:
-        doc = json.loads(b"".join(chunks).decode("utf-8"))
+        doc = json.loads(
+            b"".join(chunks).decode("utf-8"),
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+        )
     except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
         return "error", None
     if not isinstance(doc, dict):

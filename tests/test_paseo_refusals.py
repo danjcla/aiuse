@@ -585,10 +585,13 @@ def test_scans_guard_home_tilde_and_invalid_agents_dir(monkeypatch):
         assert scan_antigravity_capacity(agents_dir=bad_dir, now=now) is None
         assert scan_paseo_throttle(agents_dir=bad_dir, now=now) is None
 
-    monkeypatch.setenv("HOME", "")
-    assert scan_paseo_quota_refusals(agents_dir="~/agents", now=now) == []
-    assert scan_antigravity_capacity(agents_dir="~/agents", now=now) is None
-    assert scan_paseo_throttle(agents_dir="~/agents", now=now) is None
+    for empty_home in ("", "   "):
+        monkeypatch.setenv("HOME", empty_home)
+        assert paseo_refusals._coerce_path_str("~/agents") is None
+        assert paseo_refusals._coerce_path_str("~") is None
+        assert scan_paseo_quota_refusals(agents_dir="~/agents", now=now) == []
+        assert scan_antigravity_capacity(agents_dir="~/agents", now=now) is None
+        assert scan_paseo_throttle(agents_dir="~/agents", now=now) is None
 
     monkeypatch.delenv("HOME", raising=False)
     assert scan_paseo_quota_refusals(agents_dir="~/agents", now=now) == []
@@ -727,8 +730,11 @@ def test_paseo_note_evidence_gone_guards_traversal_symlinks_home_and_corrupt(tmp
     assert paseo_refusals.paseo_note_evidence_gone("~/.paseo/agents/../../etc/passwd") is False
     assert paseo_refusals.paseo_note_evidence_gone(" ~/.paseo/agents/proj/a.json") is False
 
-    monkeypatch.setenv("HOME", "")
-    assert paseo_refusals.paseo_note_evidence_gone("~/.paseo/agents/proj/a.json") is False
+    for empty_home in ("", "   "):
+        monkeypatch.setenv("HOME", empty_home)
+        assert paseo_refusals.paseo_note_evidence_gone("~/.paseo/agents/proj/a.json") is False
+        assert paseo_refusals.paseo_note_evidence_gone("~/agents") is False
+        assert paseo_refusals.paseo_note_evidence_gone("~") is False
 
     monkeypatch.delenv("HOME", raising=False)
     assert paseo_refusals.paseo_note_evidence_gone("~/.paseo/agents/proj/a.json") is False
@@ -767,3 +773,60 @@ def test_control_chars_are_sanitized_in_refusal_capacity_and_throttle_outputs():
     assert throttle is not None
     assert not paseo_refusals._has_control_chars(throttle["message"])
     assert not paseo_refusals._has_control_chars(throttle["error"])
+
+
+def test_duplicate_json_keys_and_nonfinite_constants_are_rejected():
+    now = utcnow()
+    stamp = now.isoformat().replace("+00:00", "Z")
+    proj = paseo_refusals.paseo_agents_dir() / "proj"
+    proj.mkdir(parents=True, exist_ok=True)
+
+    dup_status = proj / "dup-status.json"
+    dup_status.write_text(
+        json.dumps(
+            {
+                "provider": "antigravity",
+                "lastError": AGY_GPT,
+                "updatedAt": stamp,
+                "runtimeInfo": {"provider": "antigravity", "model": "claude-sonnet-5-5-medium"},
+            }
+        )[:-1]
+        + ', "lastStatus": "idle", "lastStatus": "error"}'
+    )
+
+    nested_dup = proj / "dup-nested.json"
+    nested_dup.write_text(
+        '{"provider": "pi", "lastStatus": "error", '
+        f'"lastError": {json.dumps(AGY_CAPACITY)}, "updatedAt": {json.dumps(stamp)}, '
+        '"runtimeInfo": {"provider": "pi", "model": "antigravity/claude-sonnet-5-5", '
+        '"model": "antigravity/gemini-3.8-flash"}}'
+    )
+
+    dup_throttle = proj / "dup-throttle.json"
+    dup_throttle.write_text(
+        '{"provider": "pi", "lastStatus": "idle", "lastStatus": "error", '
+        f'"lastError": {json.dumps(ZAI_429)}, "updatedAt": {json.dumps(stamp)}, '
+        '"runtimeInfo": {"provider": "pi", "model": "zai/glm-5.3-flash"}}'
+    )
+
+    nan_doc = proj / "nan.json"
+    nan_doc.write_text(
+        '{"provider": "antigravity", "lastStatus": "error", '
+        f'"lastError": {json.dumps(AGY_GPT)}, "updatedAt": {json.dumps(stamp)}, '
+        '"extra": NaN, "runtimeInfo": {"provider": "antigravity", "model": "claude-sonnet-5-5-medium"}}'
+    )
+
+    inf_doc = proj / "inf.json"
+    inf_doc.write_text(
+        '{"provider": "antigravity", "lastStatus": "error", '
+        f'"lastError": {json.dumps(AGY_GPT)}, "updatedAt": {json.dumps(stamp)}, '
+        '"extra": Infinity, "runtimeInfo": {"provider": "antigravity", "model": "claude-sonnet-5-5-medium"}}'
+    )
+
+    for bad_path in (dup_status, nested_dup, dup_throttle, nan_doc, inf_doc):
+        assert paseo_refusals._read_json_regular(bad_path) == ("error", None)
+        assert paseo_refusals.paseo_note_evidence_gone(str(bad_path)) is False
+
+    assert scan_paseo_quota_refusals(now=now) == []
+    assert scan_antigravity_capacity(now=now) is None
+    assert scan_paseo_throttle(now=now) is None
