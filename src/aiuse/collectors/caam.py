@@ -53,9 +53,10 @@ _SECRET_KEY_FRAGMENTS = (
     "id_token",
     "api_key",
 )
-# Match token prefixes at the start or after common delimiters/labels (e.g.
-# "caam health: ", "Bearer ", "token=") without flagging ordinary words.
-_SECRET_TOKEN_RE = re.compile(r"(?:^|[\s=:\"'`(/])(?:eyJ|sk-|ghp_|github_pat_)")
+# Match token prefixes not preceded by word/hyphen characters (e.g. start of
+# string, "caam health: ", "Bearer ", "token=", punctuation) without flagging
+# ordinary words.
+_SECRET_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:eyJ|sk-|ghp_|github_pat_)")
 _MAX_REDACT_DEPTH = 64
 
 # `caam status` is a local, no-network vault read; a short budget is plenty.
@@ -126,7 +127,11 @@ def _from_row(row: dict[str, Any], *, status_tool: dict[str, Any] | None) -> Acc
     if not windows:
         return None
 
-    notes = [f"caam vault profile limits via {usage.get('source') or 'vault'}."]
+    raw_source = usage.get("source")
+    source_label = str(raw_source) if raw_source else "vault"
+    if _looks_secret(source_label):
+        source_label = "[redacted]"
+    notes = [f"caam vault profile limits via {source_label}."]
     notes.extend(_usage_notes(usage))
     plan = usage.get("plan_type")
     if status_tool is not None:
@@ -134,11 +139,14 @@ def _from_row(row: dict[str, Any], *, status_tool: dict[str, Any] | None) -> Acc
         if not plan:
             plan = _identity_plan(status_tool)
 
+    account_text = str(row["profile_name"]) if row.get("profile_name") else None
+    plan_text = str(plan) if plan else None
+
     return AccountUsage(
         source="caam",
         provider=provider,
-        account=str(row["profile_name"]) if row.get("profile_name") else None,
-        plan=str(plan) if plan else None,
+        account=None if account_text is None or _looks_secret(account_text) else account_text,
+        plan=None if plan_text is None or _looks_secret(plan_text) else plan_text,
         windows=windows,
         notes=notes,
         collected_at=_safe_parse_dt(usage.get("fetched_at")),
@@ -177,8 +185,9 @@ def _window(block: dict[str, Any], fallback_label: str) -> QuotaWindow | None:
     resets = _safe_parse_dt(block.get("resets_at"))
     if resets is not None and resets.year <= 1:
         resets = None  # Go zero time, not a real timestamp
+    raw_label = str(block.get("label") or fallback_label)
     return QuotaWindow(
-        label=str(block.get("label") or fallback_label),
+        label=fallback_label if _looks_secret(raw_label) else raw_label,
         used_percent=used,
         remaining_percent=(0.0 if (rem := 100.0 - used) == 0.0 else rem) if 0.0 <= used <= 100.0 else None,
         resets_at=resets,
@@ -191,7 +200,7 @@ def _usage_notes(usage: dict[str, Any]) -> list[str]:
     """Short health lines from the limits payload itself."""
     notes: list[str] = []
     quota_status = str(usage.get("quota_status") or "").strip()
-    if quota_status and quota_status != "ok":
+    if quota_status and quota_status != "ok" and not _looks_secret(quota_status):
         notes.append(f"caam quota_status: {quota_status}")
     burn = usage.get("burn_rate")
     if isinstance(burn, dict):
@@ -256,16 +265,17 @@ def _looks_secret(value: str) -> bool:
 
 
 def _redact(value: Any, *, _depth: int = 0) -> Any:
-    """Deep copy with secret-named keys and token-shaped values dropped."""
+    """Deep copy with secret keys dropped and token-shaped values redacted."""
     if _depth >= _MAX_REDACT_DEPTH:
         return "[truncated]"
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in value.items():
-            name = str(key).lower()
-            if any(fragment in name for fragment in _SECRET_KEY_FRAGMENTS):
+            raw_key = str(key)
+            name = raw_key.lower()
+            if _looks_secret(raw_key) or any(fragment in name for fragment in _SECRET_KEY_FRAGMENTS):
                 continue
-            out[str(key)] = _redact(item, _depth=_depth + 1)
+            out[raw_key] = _redact(item, _depth=_depth + 1)
         return out
     if isinstance(value, list):
         return [_redact(item, _depth=_depth + 1) for item in value]

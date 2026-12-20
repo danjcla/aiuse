@@ -359,3 +359,83 @@ def test_from_row_handles_year_one_offset_fetched_at():
 def test_status_tools_ignores_non_list_tools(monkeypatch, bad_tools):
     monkeypatch.setattr("aiuse.collectors.caam.run_json", lambda *_a, **_kw: {"tools": bad_tools})
     assert _status_tools(timeout=5.0) == {}
+
+
+def test_from_row_redacts_token_shaped_metadata_notes_and_keys():
+    row = _row("claude")
+    row["profile_name"] = "sk-profile"
+    row["usage"]["source"] = "Bearer eyJleak"
+    row["usage"]["quota_status"] = "sk-leak"
+    row["usage"]["plan_type"] = "eyJplanleak"
+    row["usage"]["primary_window"]["label"] = "sk-label"
+    row["usage"]["sk-header"] = "hdr-val"
+    row["usage"]["eyJheader"] = "jwt-hdr-val"
+
+    account = _from_row(row, status_tool=STATUS["tools"][0])
+    assert account is not None
+    assert account.account is None
+    assert account.plan is None
+    assert account.windows[0].label == "primary"
+    assert "caam vault profile limits via [redacted]." in account.notes
+    assert not any("quota_status" in note for note in account.notes)
+    assert "sk-header" not in account.raw["usage"]
+    assert "eyJheader" not in account.raw["usage"]
+
+    serialized = json.dumps(
+        {
+            "notes": account.notes,
+            "account": account.account,
+            "plan": account.plan,
+            "label": account.windows[0].label,
+            "raw": account.raw,
+            "window_raw": account.windows[0].raw,
+        }
+    )
+    for leaked in (
+        "eyJleak",
+        "sk-leak",
+        "sk-profile",
+        "eyJplanleak",
+        "sk-label",
+        "sk-header",
+        "eyJheader",
+    ):
+        assert leaked not in serialized
+
+    # Identity plan fallback from status_tool is also filtered.
+    codex_row = _row("codex")
+    codex_status = copy.deepcopy(STATUS["tools"][1])
+    codex_status["identity"]["plan_type"] = "eyJstatusplan"
+    codex_account = _from_row(codex_row, status_tool=codex_status)
+    assert codex_account is not None
+    assert codex_account.plan is None
+
+
+def test_usage_notes_filters_secret_quota_status_and_keeps_benign():
+    assert _usage_notes({"quota_status": "sk-leak"}) == []
+    assert _usage_notes({"quota_status": "degraded"}) == ["caam quota_status: degraded"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a,sk-test",
+        "a;sk-test",
+        "[eyJtest]",
+        "{eyJtest}",
+        "<" + "gh" + "p_test>",
+        "a|sk-test",
+        "a&sk-test",
+        "a?sk-test",
+        "a\\sk-test",
+        "a+sk-test",
+        ";" + "github" + "_pat_test",
+    ],
+)
+def test_looks_secret_matches_punctuation_delimiters(value):
+    assert _looks_secret(value) is True
+
+
+@pytest.mark.parametrize("value", ["task-foo", "disk-space", "primary", "risk-free", "desktop"])
+def test_looks_secret_ignores_benign_words(value):
+    assert _looks_secret(value) is False
