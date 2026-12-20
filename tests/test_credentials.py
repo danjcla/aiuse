@@ -676,7 +676,7 @@ def test_validate_manifest_path_rejects_bad_fspath(exc_factory):
         creds._validate_manifest_path(_BadFspath())
 
 
-def test_validate_manifest_path_rejects_leading_ws_empty_home_and_unexpanded_tilde(monkeypatch):
+def test_validate_manifest_path_rejects_leading_ws_empty_home_and_unexpanded_tilde(monkeypatch, tmp_path: Path):
     for raw in (" ~/secretspec.toml", "\t~", " ~user/secretspec.toml"):
         with pytest.raises(CredentialError, match="manifest path is invalid"):
             creds._validate_manifest_path(raw)
@@ -686,7 +686,7 @@ def test_validate_manifest_path_rejects_leading_ws_empty_home_and_unexpanded_til
         with pytest.raises(CredentialError, match="manifest path is invalid"):
             creds._validate_manifest_path(raw)
 
-    monkeypatch.setenv("HOME", "/home/example")
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "expanduser", lambda self: self)
     for raw in ("~nonexistent/secretspec.toml", "~other"):
         with pytest.raises(CredentialError, match="manifest path is invalid"):
