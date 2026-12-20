@@ -1010,7 +1010,7 @@ def test_openrouter_native_pinning_priority_and_registry_parity(monkeypatch):
         source="codexbar",
         provider="openrouter",
         billing_kind=BillingKind.PREPAID_BALANCE,
-        balance_usd=39.5,
+        balance_usd=37.0,
     )
     pinned, _pinned_checks = _select_and_cross_check(
         [codexbar_live, native],

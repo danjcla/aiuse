@@ -97,6 +97,26 @@ def test_collect_openrouter_rejects_bool_and_non_finite_values(monkeypatch, fiel
         collect_openrouter(environ={"AIUSE_OPENROUTER_MANAGEMENT_KEY": "sk-or-example"})
 
 
+@pytest.mark.parametrize("negative_value", [-0.01, -5.0])
+@pytest.mark.parametrize("field", ["total_credits", "total_usage"])
+def test_collect_openrouter_rejects_negative_values(monkeypatch, field, negative_value):
+    payload = {"total_credits": 50.0, "total_usage": 10.0}
+    payload[field] = negative_value
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": payload}
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: FakeResponse())
+    with pytest.raises(CollectorError, match="negative total_credits or total_usage"):
+        collect_openrouter(environ={"AIUSE_OPENROUTER_MANAGEMENT_KEY": "sk-or-example"})
+
+
 @pytest.mark.parametrize("status", [401, 403])
 def test_collect_openrouter_handles_401_403(monkeypatch, status):
     class FakeResponseAuthError:

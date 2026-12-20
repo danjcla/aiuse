@@ -72,6 +72,9 @@ def collect_openrouter(
     if total_credits is None or total_usage is None:
         raise CollectorError("OpenRouter API response missing numeric total_credits or total_usage")
 
+    if total_credits < 0 or total_usage < 0:
+        raise CollectorError("OpenRouter API response has negative total_credits or total_usage")
+
     remaining_credits = total_credits - total_usage
     if remaining_credits < 0:
         remaining_credits = 0.0
