@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
 
 from aiuse.analysis.use_or_lose import analyze_use_or_lose
-from aiuse.collectors.acp_usage import collect_acp, scan_acp_logs
+from aiuse.collectors.acp_usage import (
+    _as_int,
+    _non_negative_finite_float,
+    _parse_log,
+    collect_acp,
+    scan_acp_logs,
+)
 from aiuse.collectors.runner import _select_and_cross_check
 from aiuse.config import validate_config
 from aiuse.models import AccountUsage, BillingKind, QuotaWindow, Snapshot, utcnow
@@ -346,3 +356,169 @@ def test_usage_sources_command_prints_json(tmp_path, capsys):
     claude = next(row for row in payload["providers"] if row["provider"] == "claude")
     assert claude["pinned_source"] == "cswap"
     assert any(source["id"] == "acp" and source["status"] == "ignored" for source in claude["sources"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -1,
+        -0.5,
+        -1e30,
+        None,
+        "123",
+        [],
+        {},
+    ],
+)
+def test_as_int_rejects_bool_non_finite_negative_and_non_numeric(value):
+    assert _as_int(value) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0),
+        (0.0, 0),
+        (-0.0, 0),
+        (42, 42),
+        (42.9, 42),
+        (10**400, 10**400),
+    ],
+)
+def test_as_int_accepts_non_negative_numbers(value, expected):
+    assert _as_int(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -0.01,
+        -5.0,
+        -1,
+        10**400,
+        None,
+        "0.5",
+        [],
+        {},
+    ],
+)
+def test_non_negative_finite_float_rejects_invalid_values(value):
+    assert _non_negative_finite_float(value) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0.0),
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (0.25, 0.25),
+        (3, 3.0),
+    ],
+)
+def test_non_negative_finite_float_accepts_valid_values(value, expected):
+    result = _non_negative_finite_float(value)
+    assert result == expected
+    assert isinstance(result, float)
+    if expected == 0.0:
+        assert math.copysign(1.0, result) == 1.0
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [True, False, float("nan"), float("inf"), float("-inf"), -5.0, -0.001],
+)
+def test_cost_amount_ignores_bool_non_finite_and_negative_values(tmp_path, amount):
+    _write(
+        tmp_path,
+        "20261009-120000-claude-1.jsonl",
+        [_usage_update(100, 1000, cost={"amount": amount, "currency": "USD"})],
+    )
+
+    context = collect_acp(log_dir=tmp_path, max_age_hours=0)[0].context_usage
+
+    assert context is not None
+    assert context.used == 100
+    assert context.size == 1000
+    assert context.cost_amount is None
+    assert context.cost_currency is None
+
+
+@pytest.mark.parametrize("amount", [0.0, 0, 1.75])
+def test_cost_amount_accepts_zero_and_positive_numbers(tmp_path, amount):
+    _write(
+        tmp_path,
+        "20261009-120000-claude-2.jsonl",
+        [_usage_update(100, 1000, cost={"amount": amount, "currency": "USD"})],
+    )
+
+    context = collect_acp(log_dir=tmp_path, max_age_hours=0)[0].context_usage
+
+    assert context is not None
+    assert context.cost_amount == float(amount)
+    assert context.cost_currency == "USD"
+
+
+def test_parse_log_and_collect_acp_guard_malformed_numeric_fields_and_recursion(tmp_path):
+    log = tmp_path / "20261009-213010-claude-99.jsonl"
+    deeply_nested = '{"usage":' * 2000 + "1" + "}" * 2000
+    lines = [
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": NaN, "size": Infinity, "cost": {"amount": -Infinity, "currency": "BAD"}}}',
+        deeply_nested,
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": 2500, "size": 10000, "cost": {"amount": 0.42, "currency": "USD"}}}',
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": true, "size": -1, "cost": {"amount": false, "currency": "EUR"}}}',
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": -5, "size": -Infinity, "cost": {"amount": NaN, "currency": "GBP"}}}',
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": Infinity, "size": false, "cost": {"amount": -1.0, "currency": "JPY"}}}',
+    ]
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    parsed = _parse_log(log)
+    assert parsed is not None
+    assert parsed["used"] == 2500
+    assert parsed["size"] == 10000
+    assert parsed["cost_amount"] == 0.42
+    assert parsed["cost_currency"] == "USD"
+    assert parsed["signals"] == ("usage_update",)
+
+    accounts = collect_acp(log_dir=tmp_path, max_age_hours=0)
+    assert len(accounts) == 1
+    context = accounts[0].context_usage
+    assert context is not None
+    assert context.used == 2500
+    assert context.size == 10000
+    assert context.used_percent == 25.0
+    assert context.remaining_percent == 75.0
+    assert context.cost_amount == 0.42
+    assert context.cost_currency == "USD"
+
+
+def test_parse_log_ignores_only_invalid_usage_update(tmp_path):
+    log = tmp_path / "20261009-213010-claude-100.jsonl"
+    log.write_text(
+        '{"kind": "update", "data": {"sessionUpdate": "usage_update", "used": NaN, "size": Infinity, "cost": {"amount": true, "currency": "USD"}}}\n',
+        encoding="utf-8",
+    )
+
+    assert _parse_log(log) is None
+    assert collect_acp(log_dir=tmp_path, max_age_hours=0) == []
+
+
+def test_parse_log_returns_none_on_unicode_decode_error(tmp_path, monkeypatch):
+    log = tmp_path / "20261009-213010-claude-101.jsonl"
+    log.write_text("", encoding="utf-8")
+
+    def _raise_unicode(*_args, **_kwargs):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(Path, "open", _raise_unicode)
+    assert _parse_log(log) is None

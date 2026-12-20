@@ -17,6 +17,7 @@ which do not need the vendor TUI to be installed.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -225,7 +226,7 @@ def _parse_log(path: Path) -> dict[str, Any] | None:
                     continue
                 try:
                     event = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -255,7 +256,7 @@ def _parse_log(path: Path) -> dict[str, Any] | None:
                         turn_quota = meta["quota"]
                         if "quota" not in signals:
                             signals.append("quota")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if used is None and size is None and turn_usage is None and turn_quota is None:
         return None
@@ -291,11 +292,13 @@ def _usage_update_fields(
     if parsed_size is not None:
         size = parsed_size
     cost = payload.get("cost")
-    if isinstance(cost, dict) and isinstance(cost.get("amount"), (int, float)):
-        cost_amount = float(cost["amount"])
-        currency = cost.get("currency")
-        if isinstance(currency, str) and currency.strip():
-            cost_currency = currency.strip()
+    if isinstance(cost, dict):
+        parsed_cost = _non_negative_finite_float(cost.get("amount"))
+        if parsed_cost is not None:
+            cost_amount = parsed_cost
+            currency = cost.get("currency")
+            if isinstance(currency, str) and currency.strip():
+                cost_currency = currency.strip()
     return used, size, cost_amount, cost_currency
 
 
@@ -309,7 +312,23 @@ def _agent_of(name: str) -> str | None:
 def _as_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
     return int(value)
+
+
+def _non_negative_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0.0:
+        return None
+    return 0.0 if number == 0.0 else number
 
 
 def _percents(used: int | None, size: int | None) -> tuple[float | None, float | None]:
