@@ -157,7 +157,7 @@ def _normalize_utc(dt: datetime | None) -> datetime | None:
         if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
             return dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
-    except (OverflowError, OSError, ValueError):
+    except (OverflowError, OSError, TypeError, ValueError):
         return None
 
 
@@ -1274,12 +1274,9 @@ def _window_value_usd(
     shows no dollars rather than an invented figure.
     """
     rem = _finite_float(remaining)
-    if (
-        rem is None
-        or not window.window_minutes
-        or isinstance(window.window_minutes, bool)
-        or window.window_minutes <= 0
-    ):
+    raw_window_minutes = window.window_minutes
+    window_minutes = _finite_float(raw_window_minutes)
+    if rem is None or raw_window_minutes is None or window_minutes is None or window_minutes <= 0:
         return None
     plan_meta = _plan_meta(provider, dict(plans), account, reported_plan=reported_plan)
     monthly_price = _finite_float(plan_meta.get("monthly_price"))
@@ -1290,10 +1287,10 @@ def _window_value_usd(
         waking = float(_DEFAULT_WAKING_HOURS)
     val = _compute_value_at_risk(
         remaining=rem,
-        window_minutes=window.window_minutes,
+        window_minutes=raw_window_minutes,
         monthly_price=monthly_price,
         waking_hours_per_day=waking,
-        value_multiplier=window_value_multiplier(plan_meta, window.window_minutes),
+        value_multiplier=window_value_multiplier(plan_meta, raw_window_minutes),
     )
     finite_val = _finite_float(val)
     if finite_val is None:
@@ -3445,9 +3442,8 @@ def collected_meta_line(snapshot: Snapshot, n_accounts: int, n_actionable: int) 
     it), so a snapshot replayed from disk shows its own collector, not the
     running build; a record written by 5.1.3 or earlier (no recorded build) reads ``aiuse ?``.
     """
-    meta = (
-        f"Collected by aiuse {snapshot.aiuse_version or '?'} at {_safe_format_clock(snapshot.collected_at, date=True)}"
-    )
+    version = _sanitize_untrusted(snapshot.aiuse_version) or "?"
+    meta = f"Collected by aiuse {version} at {_safe_format_clock(snapshot.collected_at, date=True)}"
     meta += f" · {n_accounts} account{'s' if n_accounts != 1 else ''}"
     if n_actionable:
         meta += f" · {n_actionable} alert{'s' if n_actionable != 1 else ''}"

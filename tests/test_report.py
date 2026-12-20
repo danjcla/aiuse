@@ -3163,3 +3163,60 @@ def test_untrusted_ansi_and_control_chars_stripped_while_style_colors_preserved(
     assert "\033[1m## Disabled by operator\033[0m" in report_colored
     assert "\033[1m## Hidden by operator\033[0m" in report_colored
     assert "pwned" not in report_colored
+
+
+def test_window_value_usd_guards_invalid_window_minutes():
+    from typing import Any
+
+    from aiuse.report import _window_value_usd
+
+    plans = {"claude": {"monthly_price": 100.0}}
+    for bad in (10**400, float("nan"), float("inf"), True, 0, -1):
+        bad_minutes: Any = bad
+        win = QuotaWindow(label="Weekly", remaining_percent=50.0, window_minutes=bad_minutes)
+        assert _window_value_usd(win, 50.0, "claude", None, plans, {}) is None
+
+    valid_win = QuotaWindow(label="Weekly", remaining_percent=50.0, window_minutes=10080)
+    priced = _window_value_usd(valid_win, 50.0, "claude", None, plans, {})
+    assert priced is not None and priced > 0
+
+
+def test_normalize_utc_handles_typeerror_from_tzinfo():
+    from datetime import tzinfo
+
+    from aiuse.report import _normalize_utc
+
+    class _TypeErrTZ(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            raise TypeError("bad tz")
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return "BAD"
+
+    assert _normalize_utc(datetime(2026, 12, 20, 12, 0, tzinfo=_TypeErrTZ())) is None
+
+
+def test_collected_meta_line_sanitizes_aiuse_version():
+    from aiuse.report import collected_meta_line
+
+    when = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    snap = Snapshot(
+        collected_at=when,
+        accounts=[],
+        aiuse_version="5.11.3\x1b[31m\x1b]0;pwned\x07\x7f\x85",
+    )
+    line = collected_meta_line(snap, 1, 0)
+    assert "\x1b" not in line
+    assert "pwned" not in line
+    assert "\x7f" not in line
+    assert "\x85" not in line
+    assert "Collected by aiuse 5.11.3 at " in line
+
+    only_controls = Snapshot(collected_at=when, accounts=[], aiuse_version="\x1b[31m\x07")
+    fallback = collected_meta_line(only_controls, 1, 0)
+    assert "\x1b" not in fallback
+    assert "\x07" not in fallback
+    assert "Collected by aiuse ? at " in fallback
