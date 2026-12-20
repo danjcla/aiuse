@@ -220,6 +220,37 @@ def _strict_json_loads(text: str) -> Any:
         raise ValueError(f"Invalid JSON: {exc}") from exc
 
 
+_MAX_JSON_DEPTH = 200
+
+
+def _validate_json_tree(value: object) -> None:
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON nesting depth exceeded")
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                raise ValueError("Non-finite float in JSON payload")
+        elif isinstance(current, dict):
+            for key, child in current.items():
+                if not isinstance(key, str):
+                    raise ValueError("Non-string key in JSON object")
+                stack.append((child, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for child in current:
+                stack.append((child, depth + 1))
+
+
+def _decode_response_json(response: Any) -> Any:
+    raw_text = getattr(response, "text", None)
+    if isinstance(raw_text, str):
+        return _strict_json_loads(raw_text)
+    payload = response.json()
+    _validate_json_tree(payload)
+    return payload
+
+
 def _read_regular_file_utf8(path: Path, *, max_bytes: int = _MAX_AUTH_BYTES) -> str:
     raw_path = os.fspath(path)
     if not raw_path or _has_ctrl(raw_path):
@@ -261,6 +292,17 @@ def _scrub_secrets(text: str, *secrets: str | None) -> str:
         elif result.strip() == secret:
             result = "[REDACTED]"
     return result
+
+
+def _safe_display_url(url: str, *secrets: str | None) -> str:
+    display = url
+    try:
+        parsed = urlsplit(url)
+        if parsed.query or parsed.fragment:
+            display = parsed._replace(query="", fragment="").geturl()
+    except ValueError:
+        display = url
+    return _sanitize_text(_scrub_secrets(display, *secrets), limit=600)
 
 
 def _clean_header_secret(value: object) -> str | None:
@@ -450,7 +492,8 @@ def _collect_via_api_key(
         if raw_override.strip() or _has_ctrl(raw_override):
             override_url = _clean_override_url(raw_override)
             data = _fetch_json(override_url, key, safe_timeout)
-            return _account_from_payload(data, override_url, account=account)
+            safe_override_url = _safe_display_url(override_url, key)
+            return _account_from_payload(data, safe_override_url, account=account)
     last_error: CollectorError | None = None
     saw_only_404 = True
     for path in _CANDIDATE_PATHS:
@@ -465,7 +508,7 @@ def _collect_via_api_key(
                 saw_only_404 = False
             continue
         try:
-            return _account_from_payload(data, url, account=account)
+            return _account_from_payload(data, _safe_display_url(url, key), account=account)
         except CollectorError as exc:
             last_error = exc
             saw_only_404 = False
@@ -655,7 +698,7 @@ def _portal_get(cookie: str, path: str, timeout: float, *, missing_ok: bool = Fa
     except requests.HTTPError as exc:
         raise CollectorError(f"Muse cookie: dev.meta.ai portal returned HTTP {resp.status_code} for {path}") from exc
     try:
-        payload = resp.json()
+        payload = _decode_response_json(resp)
     except (ValueError, AttributeError, RecursionError) as exc:
         if missing_ok:
             return None
@@ -1025,6 +1068,9 @@ def _post_muse_graphql(
         if validated_lsd is None:
             raise CollectorError("Muse cookie: invalid lsd token")
         clean_lsd = validated_lsd
+    clean_dtsg = _clean_header_secret(dtsg)
+    if clean_dtsg is None:
+        raise CollectorError("Muse cookie: invalid fb_dtsg token")
     clean_friendly = _clean_header_secret(friendly)
     if clean_friendly is None:
         raise CollectorError("Muse cookie: invalid GraphQL friendly name")
@@ -1045,7 +1091,7 @@ def _post_muse_graphql(
     if clean_lsd:
         headers["X-FB-LSD"] = clean_lsd
     data = {
-        "fb_dtsg": dtsg,
+        "fb_dtsg": clean_dtsg,
         "lsd": clean_lsd,
         "doc_id": doc_id,
         "variables": encoded_vars,
@@ -1060,9 +1106,10 @@ def _post_muse_graphql(
             )
         resp.raise_for_status()
         try:
-            payload = resp.json()
+            payload = _decode_response_json(resp)
         except (ValueError, RecursionError) as exc:
-            text = resp.text if isinstance(resp.text, str) else ""
+            raw_text = getattr(resp, "text", None)
+            text = raw_text if isinstance(raw_text, str) else ""
             if "<!DOCTYPE html" in text or text.lstrip().startswith("<"):
                 raise CollectorError(
                     "Muse cookie: dev.meta.ai returned HTML (session expired); "
@@ -1078,7 +1125,7 @@ def _post_muse_graphql(
                 raw_msg = errs.get("message", errs)
             else:
                 raw_msg = errs
-            msg = _sanitize_text(_scrub_secrets(str(raw_msg), clean_cookie, dtsg, clean_lsd))
+            msg = _sanitize_text(_scrub_secrets(str(raw_msg), clean_cookie, clean_dtsg, clean_lsd))
             raise CollectorError(f"Muse cookie: dev.meta.ai GraphQL error: {msg}")
         return payload
     except requests.RequestException as exc:
@@ -1158,13 +1205,14 @@ def _accounts_from_muse_cookie_payloads(
     Prefer spend as ``usage_credits.used`` with no ``balance_usd`` so the report
     can label it ``↑ $X PAYG`` instead of ``↓ $X prepaid``.
     """
+    safe_url = _safe_display_url(url)
     if not isinstance(data, dict):
-        raise CollectorError(f"Muse cookie: unexpected GraphQL response at {url}")
+        raise CollectorError(f"Muse cookie: unexpected GraphQL response at {safe_url}")
     team = data.get("data", {}).get("team") if isinstance(data.get("data"), dict) else None
     if not isinstance(team, dict):
         team = data.get("team") if isinstance(data.get("team"), dict) else None
     if not isinstance(team, dict):
-        raise CollectorError(f"Muse cookie: GraphQL response missing data.team at {url}")
+        raise CollectorError(f"Muse cookie: GraphQL response missing data.team at {safe_url}")
 
     remaining = _pe_currency_usd(team.get("free_money_remaining_currency_amount"))
     granted = _pe_currency_usd(team.get("free_money_granted_currency_amount"))
@@ -1177,15 +1225,15 @@ def _accounts_from_muse_cookie_payloads(
                 billing = team[k]
                 break
     if isinstance(billing, dict) and "free_money_remaining_currency_amount" not in team:
-        return _accounts_from_legacy_billing_info(billing, data, url)
+        return _accounts_from_legacy_billing_info(billing, data, safe_url)
 
     if remaining is None and "free_money_remaining_currency_amount" not in team and not isinstance(billing, dict):
-        raise CollectorError(f"Muse cookie: GraphQL team missing free_money_remaining_currency_amount at {url}")
+        raise CollectorError(f"Muse cookie: GraphQL team missing free_money_remaining_currency_amount at {safe_url}")
 
     free_remaining = 0.0 if remaining is None else remaining
     notes = [
         "Live data fetched directly from Muse (dev.meta.ai GraphQL).",
-        f"Endpoint: {url} banner={_BILLING_DOC_ID} spend={_SPEND_DOC_ID}.",
+        f"Endpoint: {safe_url} banner={_BILLING_DOC_ID} spend={_SPEND_DOC_ID}.",
         "Muse dashboard balance is ↑ PAYG spend (counts up from $0), "
         "not ↓ prepaid (DeepSeek / oc-zen count down to $0).",
     ]
@@ -1234,6 +1282,8 @@ def _accounts_from_muse_cookie_payloads(
 
 
 def _accounts_from_legacy_billing_info(billing: dict[str, Any], data: Any, url: str) -> list[AccountUsage]:
+    safe_url = _safe_display_url(url)
+
     def amt(obj: Any) -> float | None:
         if isinstance(obj, dict):
             v = obj.get("amount", obj.get("amount_with_offset"))
@@ -1258,11 +1308,11 @@ def _accounts_from_legacy_billing_info(billing: dict[str, Any], data: Any, url: 
         balance_usd = credit_limit
     if balance_usd is None and credit_limit is None and rem is None:
         raise CollectorError(
-            f"Muse cookie: billing_info had no recognizable amount at {url}: {_sanitize_text(billing)}"
+            f"Muse cookie: billing_info had no recognizable amount at {safe_url}: {_sanitize_text(billing)}"
         )
     notes = [
         "Live data fetched directly from Muse (dev.meta.ai GraphQL).",
-        f"Endpoint: {url} doc_id {_BILLING_DOC_ID}",
+        f"Endpoint: {safe_url} doc_id {_BILLING_DOC_ID}",
     ]
     if credit_limit is not None and rem is not None:
         diff = credit_limit - rem
@@ -1296,12 +1346,12 @@ def _accounts_from_legacy_billing_info(billing: dict[str, Any], data: Any, url: 
         ]
     if balance_usd is None:
         raise CollectorError(
-            f"Muse cookie: billing_info had no recognizable amount at {url}: {_sanitize_text(billing)}"
+            f"Muse cookie: billing_info had no recognizable amount at {safe_url}: {_sanitize_text(billing)}"
         )
     safe_balance = _finite_float(balance_usd)
     if safe_balance is None:
         raise CollectorError(
-            f"Muse cookie: billing_info had no recognizable amount at {url}: {_sanitize_text(billing)}"
+            f"Muse cookie: billing_info had no recognizable amount at {safe_url}: {_sanitize_text(billing)}"
         )
     notes.append(f"Muse balance: ↓ ${safe_balance:.2f} prepaid.")
     return [
@@ -1372,7 +1422,7 @@ def _fetch_json(url: str, key: str, timeout: float) -> object:
     clean_key = _clean_header_secret(key)
     if clean_key is None:
         raise CollectorError("Muse API: invalid API key header")
-    safe_url = _sanitize_text(_scrub_secrets(url, clean_key), limit=600)
+    safe_url = _safe_display_url(url, clean_key)
     req_timeout = _safe_timeout(timeout)
     try:
         response = requests.get(
@@ -1394,7 +1444,7 @@ def _fetch_json(url: str, key: str, timeout: float) -> object:
             raise CollectorError(f"Muse API returned HTTP 404 at {safe_url}")
         response.raise_for_status()
         try:
-            return response.json()
+            return _decode_response_json(response)
         except (ValueError, RecursionError) as exc:
             raise CollectorError(f"Muse API returned invalid JSON at {safe_url}") from exc
     except requests.HTTPError as exc:
@@ -1405,8 +1455,9 @@ def _fetch_json(url: str, key: str, timeout: float) -> object:
 
 
 def _account_from_payload(data: object, url: str, *, account: str | None = None) -> list[AccountUsage]:
+    safe_url = _safe_display_url(url)
     if not isinstance(data, dict):
-        raise CollectorError(f"Muse API response is not an object at {url}")
+        raise CollectorError(f"Muse API response is not an object at {safe_url}")
 
     # ClinePass-like limits array (subscription windows) — handle first so a
     # prepaid fallback does not swallow a real window pool.
@@ -1421,7 +1472,7 @@ def _account_from_payload(data: object, url: str, *, account: str | None = None)
                 windows=windows,
                 notes=[
                     "Live data fetched directly from Muse (Meta Model API).",
-                    f"Endpoint: {url}",
+                    f"Endpoint: {safe_url}",
                 ],
                 raw=data if isinstance(data, dict) else {},
             )
@@ -1433,7 +1484,7 @@ def _account_from_payload(data: object, url: str, *, account: str | None = None)
         balance, total, used, raw = prepaid
         notes = [
             "Live data fetched directly from Muse (Meta Model API).",
-            f"Endpoint: {url}",
+            f"Endpoint: {safe_url}",
         ]
         if total is not None and used is not None:
             notes.append(f"Muse credits: ${total:.2f} funded, ${used:.2f} spent, ${balance:.2f} remaining.")
@@ -1458,7 +1509,7 @@ def _account_from_payload(data: object, url: str, *, account: str | None = None)
     if credits is not None:
         notes = [
             "Live data fetched directly from Muse (Meta Model API).",
-            f"Endpoint: {url}",
+            f"Endpoint: {safe_url}",
         ]
         if credits.used is not None and credits.limit is not None and credits.remaining is not None:
             notes.append(
@@ -1479,7 +1530,7 @@ def _account_from_payload(data: object, url: str, *, account: str | None = None)
             )
         ]
 
-    raise CollectorError(f"Muse API response at {url} had no recognizable balance or limits field")
+    raise CollectorError(f"Muse API response at {safe_url} had no recognizable balance or limits field")
 
 
 def _balance_from_payload(data: dict) -> tuple[float, float | None, float | None, dict] | None:
@@ -1835,7 +1886,7 @@ def _read_muse_keychain_access_token(env: Mapping[str, str] | None = None) -> st
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if result.returncode != 0 or not isinstance(result.stdout, str):
+    if type(result.returncode) is not int or result.returncode != 0 or not isinstance(result.stdout, str):
         return None
     if len(result.stdout.encode("utf-8")) > _MAX_KEYCHAIN_BYTES:
         return None
@@ -1909,7 +1960,7 @@ def _fetch_muse_code_key(token: str, timeout: float) -> dict[str, Any] | None:
     if response.status_code != 200:
         return None
     try:
-        payload = response.json()
+        payload = _decode_response_json(response)
     except (ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
@@ -2062,7 +2113,7 @@ def _resolve_key_via_secretspec(env: Mapping[str, str], timeout: float) -> str |
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        if result.returncode == 0 and isinstance(result.stdout, str):
+        if type(result.returncode) is int and result.returncode == 0 and isinstance(result.stdout, str):
             key = _clean_header_secret(result.stdout.removesuffix("\n").removesuffix("\r"))
             if key:
                 return key
@@ -2095,7 +2146,7 @@ def _resolve_via_sudo_secretspec(executable: str, timeout: float) -> str | None:
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        if result.returncode == 0 and isinstance(result.stdout, str):
+        if type(result.returncode) is int and result.returncode == 0 and isinstance(result.stdout, str):
             key = _clean_header_secret(result.stdout.removesuffix("\n").removesuffix("\r"))
             if key:
                 return key
@@ -2130,7 +2181,7 @@ def _resolve_cookie(env: Mapping[str, str], timeout: float, *, allow_secretspec:
                 timeout=safe_timeout,
                 check=False,
             )
-            if result.returncode == 0 and isinstance(result.stdout, str):
+            if type(result.returncode) is int and result.returncode == 0 and isinstance(result.stdout, str):
                 return _clean_header_secret(result.stdout.removesuffix("\n").removesuffix("\r"))
         except (OSError, subprocess.SubprocessError):
             return None
@@ -2160,6 +2211,6 @@ def _resolve_cookie(env: Mapping[str, str], timeout: float, *, allow_secretspec:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if result.returncode != 0 or not isinstance(result.stdout, str):
+    if type(result.returncode) is not int or result.returncode != 0 or not isinstance(result.stdout, str):
         return None
     return _clean_header_secret(result.stdout.removesuffix("\n").removesuffix("\r"))

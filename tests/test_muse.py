@@ -427,10 +427,10 @@ def test_collect_via_cookie_uses_team_id_and_spend_query(monkeypatch):
 
     class FakePost:
         status_code = 200
-        text = "{}"
 
         def __init__(self, payload):
             self._payload = payload
+            self.text = json.dumps(payload)
 
         def raise_for_status(self):
             pass
@@ -1137,10 +1137,10 @@ def test_post_muse_graphql_and_json_error_guards(monkeypatch):
 
         class ErrResp:
             status_code = 200
-            text = "{}"
 
             def __init__(self, _errs=errs):
                 self._errs = _errs
+                self.text = json.dumps({"errors": _errs})
 
             def raise_for_status(self):
                 pass
@@ -1297,3 +1297,184 @@ def test_numeric_and_timestamp_guards(monkeypatch):
             env={"AIUSE_TEST_MUSE_SUBS": "1", "AIUSE_MUSE_ACCESS_TOKEN": "dca:test"},
         )
         assert windows == []
+
+
+def test_collect_via_api_key_scrubs_override_url_secrets_in_notes_and_errors(monkeypatch):
+    from aiuse.collectors import muse as muse_mod
+
+    secret = "SUPERSECRETKEY123"
+    query_url = f"https://example.com/u?k={secret}#frag-{secret}"
+    path_url = f"https://example.com/{secret}/u?k={secret}"
+
+    class OkResp:
+        status_code = 200
+
+        def __init__(self, payload: dict):
+            self.text = json.dumps(payload)
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    for payload in (
+        {"balance": 12.5},
+        {"limits": [{"type": "five_hour", "percentUsed": 10.0}]},
+        {"used": 2.0, "limit": 10.0},
+    ):
+        for target_url in (query_url, path_url):
+            monkeypatch.setattr(requests, "get", lambda *_a, _p=payload, **_k: OkResp(_p))
+            rows = muse_mod._collect_via_api_key(
+                secret,
+                {"AIUSE_MUSE_API_URL": target_url},
+                10.0,
+            )
+            assert len(rows) == 1
+            assert rows[0].error is None
+            assert all(secret not in note for note in rows[0].notes)
+            assert "?k=" not in " ".join(rows[0].notes)
+            assert "#frag-" not in " ".join(rows[0].notes)
+
+    monkeypatch.setattr(requests, "get", lambda *_a, **_k: OkResp({"unknown": 1}))
+    with pytest.raises(CollectorError) as exc_info:
+        muse_mod._collect_via_api_key(secret, {"AIUSE_MUSE_API_URL": query_url}, 10.0)
+    assert secret not in str(exc_info.value)
+    assert "?k=" not in str(exc_info.value)
+
+    # Direct calls to _account_from_payload and _accounts_from_muse_cookie_payloads strip query/fragment too.
+    direct_rows = muse_mod._account_from_payload({"balance": 5.0}, query_url)
+    assert all(secret not in note and "?k=" not in note for note in direct_rows[0].notes)
+
+    cookie_rows = muse_mod._accounts_from_muse_cookie_payloads(
+        {
+            "data": {
+                "team": {
+                    "free_money_remaining_currency_amount": {"amount_with_offset": "500"},
+                }
+            }
+        },
+        spend_usd=None,
+        spend_raw=None,
+        url=query_url,
+    )
+    assert all(secret not in note and "?k=" not in note for note in cookie_rows[0].notes)
+
+
+def test_http_json_decoders_reject_nonfinite_and_duplicate_keys(monkeypatch):
+    from aiuse.collectors import muse as muse_mod
+
+    class RawTextResp:
+        status_code = 200
+        url = "https://dev.meta.ai/api/auth/me"
+
+        def __init__(self, body: str):
+            self.text = body
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"balance": 10.0}
+
+    class JsonOnlyResp:
+        status_code = 200
+        url = "https://dev.meta.ai/api/auth/me"
+
+        def __init__(self, payload: object):
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    bad_texts = (
+        '{"balance": 10.0, "extra": 1e999}',
+        '{"balance": 10.0, "extra": NaN}',
+        '{"balance": 10.0, "extra": Infinity}',
+        '{"balance": 10.0, "balance": 20.0}',
+    )
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+    bad_objects: tuple[object, ...] = (
+        {"balance": 10.0, "extra": float("inf")},
+        {"balance": 10.0, "extra": float("-inf")},
+        {"balance": 10.0, "extra": float("nan")},
+        cyclic,
+    )
+    bad_responses = [RawTextResp(body) for body in bad_texts] + [JsonOnlyResp(obj) for obj in bad_objects]
+
+    for resp in bad_responses:
+        monkeypatch.setattr(requests, "get", lambda *_a, _r=resp, **_k: _r)
+        with pytest.raises(muse_mod._PortalUnavailable):
+            muse_mod._portal_get("llm_sess=good", "/api/auth/me", 5.0)
+        assert muse_mod._portal_get("llm_sess=good", "/api/portal/teams/1/billing-banner", 5.0, missing_ok=True) is None
+        with pytest.raises(CollectorError, match="invalid JSON"):
+            muse_mod._fetch_json("https://api.meta.ai/v1/usage", "sk-good", 5.0)
+
+        monkeypatch.setattr(requests, "post", lambda *_a, _r=resp, **_k: _r)
+        with pytest.raises(CollectorError, match="invalid JSON"):
+            muse_mod._post_muse_graphql(
+                "llm_sess=good",
+                "lsd",
+                "dtsg",
+                "123",
+                5.0,
+                doc_id="1",
+                friendly="TestQuery",
+                variables={},
+            )
+        assert muse_mod._fetch_muse_code_key("dca:good", 5.0) is None
+
+
+def test_subprocess_rejects_non_int_returncode_and_graphql_rejects_bad_dtsg(monkeypatch, tmp_path):
+    from aiuse.collectors import muse as muse_mod
+
+    manifest = tmp_path / "secretspec.toml"
+    manifest.write_text("", encoding="utf-8")
+
+    for bad_rc in (False, True, 0.0, "0"):
+        monkeypatch.setattr(
+            muse_mod.subprocess,
+            "run",
+            lambda *_a, _rc=bad_rc, **_k: SimpleNamespace(
+                returncode=_rc,
+                stdout=json.dumps({"access_token": "dca:should-reject"}),
+            ),
+        )
+        assert muse_mod._read_muse_keychain_access_token({"AIUSE_MUSE_KEYCHAIN": "1"}) is None
+
+        monkeypatch.setattr(
+            muse_mod.subprocess,
+            "run",
+            lambda *_a, _rc=bad_rc, **_k: SimpleNamespace(returncode=_rc, stdout="sk-should-reject\n"),
+        )
+        monkeypatch.setattr(
+            muse_mod.shutil, "which", lambda name: "/usr/bin/secretspec" if name == "secretspec" else None
+        )
+        assert muse_mod._resolve_key_via_secretspec({"SECRETSPEC_FILE": str(manifest)}, 5.0) is None
+        assert muse_mod._resolve_cookie({"SECRETSPEC_FILE": str(manifest)}, 5.0) is None
+
+        monkeypatch.setattr(
+            muse_mod.shutil,
+            "which",
+            lambda name: "/usr/bin/sudo-secretspec" if name == "sudo-secretspec" else None,
+        )
+        assert muse_mod._resolve_via_sudo_secretspec("/usr/bin/sudo-secretspec", 5.0) is None
+        assert muse_mod._resolve_cookie({}, 5.0) is None
+
+    for bad_dtsg in ("dtsg\r\nX-Evil: 1", "dtsg\n", "dtsg\x00", "", "   "):
+        with pytest.raises(CollectorError, match="fb_dtsg"):
+            muse_mod._post_muse_graphql(
+                "llm_sess=good",
+                "lsd",
+                bad_dtsg,
+                "123",
+                5.0,
+                doc_id="1",
+                friendly="TestQuery",
+                variables={},
+            )
