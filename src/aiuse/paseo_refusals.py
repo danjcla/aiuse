@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,15 @@ _EXHAUSTED_MARKERS = (
 # with NO reset time: the block stands until the operator raises the limit, so
 # the note carries a bounded fallback reset (see _UNKNOWN_RESET_FALLBACK).
 _SPEND_LIMIT_MARKER = "enforced spend limit"
+# Anthropic Console monthly API spend cap (HTTP 400 invalid_request_error):
+# "You have reached your specified API usage limits. You will regain access on
+# 2027-01-01 at 00:00 UTC." (or "specified workspace API usage limits").
+_ANTHROPIC_SPEND_LIMIT = re.compile(
+    r"you have reached your specified\s+(?:(?P<workspace>workspace)\s+)?api usage limits\.\s*"
+    r"you will regain access on\s+(?P<date>\d{4}-\d{2}-\d{2})\s+at\s+"
+    r"(?P<time>\d{2}:\d{2}(?::\d{2})?)\s+utc\b",
+    re.IGNORECASE,
+)
 # Pi z.ai: `429: {"code":"1302","message":"Rate limit reached for requests"}`.
 _THROTTLE_MARKERS = (
     "rate limit reached for requests",
@@ -97,6 +107,8 @@ def refusal_target(provider: str, model: str | None) -> tuple[str, str | None]:
     if provider == "pi" and model and "/" in model:
         namespace, _, rest = model.partition("/")
         namespace = namespace.casefold()
+        if namespace == "anthropic":
+            return "omp", "claude"
         if namespace == "openai":
             return "pi", "openai_api"
         if namespace in ("zai", "cursor", "antigravity", "xai-oauth"):
@@ -140,6 +152,82 @@ def parse_zai_usage_limit(text: str) -> tuple[str, datetime] | None:
     span = match.group("span").casefold()
     family = "weekly" if "week" in span else "5h"
     return family, naive.replace(tzinfo=timezone.utc) - ZAI_RESET_OFFSET
+
+
+def parse_anthropic_spend_limit(text: str) -> tuple[str, datetime] | None:
+    """Anthropic HTTP 400 spend-limit refusal -> ``(scope, resets_at_utc)``.
+
+    ``scope`` is ``"workspace"`` for ``specified workspace API usage limits``
+    and ``"organization"`` otherwise. Returns ``None`` when the wording or the
+    UTC reset timestamp is absent or invalid (for example ``2027-02-30``).
+    """
+    match = _ANTHROPIC_SPEND_LIMIT.search(text)
+    if match is None:
+        return None
+    stamp = f"{match.group('date')} {match.group('time')}"
+    fmt = "%Y-%m-%d %H:%M:%S" if len(match.group("time")) == 8 else "%Y-%m-%d %H:%M"
+    try:
+        naive = datetime.strptime(stamp, fmt)
+    except ValueError:
+        return None
+    scope = "workspace" if match.group("workspace") else "organization"
+    return scope, naive.replace(tzinfo=timezone.utc)
+
+
+def _pi_model_namespace(model: str | None) -> str | None:
+    if not model or "/" not in model:
+        return None
+    namespace = model.partition("/")[0].strip().casefold()
+    return namespace or None
+
+
+def _anthropic_org_of(doc: Mapping[str, Any]) -> str | None:
+    """Optional non-secret organization label recorded on a Paseo agent doc."""
+    metadata = doc.get("metadata")
+    if isinstance(metadata, Mapping):
+        for key in ("anthropic_organization", "organization"):
+            raw = metadata.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    runtime = doc.get("runtimeInfo")
+    if isinstance(runtime, Mapping):
+        for key in ("anthropicOrganization", "organization"):
+            raw = runtime.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    labels = doc.get("labels")
+    if isinstance(labels, Mapping):
+        for key in ("anthropic.organization", "anthropic_organization"):
+            raw = labels.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return None
+
+
+def _same_refused_route(doc: Mapping[str, Any], note: Mapping[str, Any]) -> bool:
+    """True when ``doc`` still reflects the same transport/pool that recorded ``note``."""
+    doc_provider = _provider_of(dict(doc))
+    doc_model = _model_of(dict(doc))
+    ev_provider = str(note.get("evidence_provider") or "").strip().lower()
+    raw_ev_model = note.get("evidence_model")
+    ev_model = raw_ev_model.strip() if isinstance(raw_ev_model, str) and raw_ev_model.strip() else None
+    if ev_provider:
+        if doc_provider != ev_provider:
+            return False
+        if ev_provider == "pi":
+            ev_ns = _pi_model_namespace(ev_model)
+            if ev_ns is not None and _pi_model_namespace(doc_model) != ev_ns:
+                return False
+    if not doc_provider:
+        return False
+    target_provider, target_family = refusal_target(doc_provider, doc_model)
+    note_provider = str(note.get("provider") or "").strip().lower()
+    note_family = note.get("pool_family")
+    if note_provider and target_provider != note_provider:
+        return False
+    if note_family and target_family and target_family != note_family:
+        return False
+    return True
 
 
 def _recent_files(root: Path, since: datetime, limit: int) -> list[Path]:
@@ -215,12 +303,15 @@ def scan_paseo_quota_refusals(
     agents_dir: str | Path | None = None,
     lookback: timedelta = timedelta(hours=DEFAULT_LOOKBACK_HOURS),
     now: datetime | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Multi-day quota refusals seen by Paseo agents, newest first per pool.
 
     Shaped like :func:`aiuse.quota_refusals.scan_acp_quota_refusals` so
     ``load_active_notes`` can persist both into the same exhaustion-note store.
     """
+    from aiuse.config import pi_anthropic_organization_name
+
     now = now or utcnow()
     root = Path(agents_dir).expanduser() if agents_dir else paseo_agents_dir()
     if not root.is_dir() or lookback.total_seconds() <= 0:
@@ -229,6 +320,48 @@ def scan_paseo_quota_refusals(
     for path, doc in _iter_error_docs(root, lookback=lookback, now=now):
         text = str(doc.get("lastError") or "")
         low = text.casefold()
+        raw_provider = _provider_of(doc)
+        raw_model = _model_of(doc)
+        anthropic_limit = parse_anthropic_spend_limit(text)
+        if anthropic_limit is not None:
+            scope, resets_at = anthropic_limit
+            if resets_at <= now:
+                continue  # already reset; a fresh collector reading wins
+            namespace = _pi_model_namespace(raw_model)
+            if raw_provider != "pi" or namespace != "anthropic":
+                continue  # keep claude subscriptions, OpenAI, and other Pi vendors unaffected
+            if scope != "organization":
+                continue  # workspace refusals must not block org-level claude-api pools without a verified binding
+            org = _anthropic_org_of(doc) or pi_anthropic_organization_name(config)
+            if org is None:
+                continue  # fail closed without shared-organization evidence
+            event = _event_time(doc) or now
+            key = ("omp", "claude")
+            if key in found and found[key][0] >= event:
+                continue
+            reason = (
+                f"paseo agent error ({path.name}): Anthropic organization API spend limit reached"
+                + (f" ({org})" if org else "")
+                + f"; resets {resets_at.isoformat()}"
+            )
+            entry: dict[str, Any] = {
+                "schema_version": "1.0",
+                "provider": "omp",
+                "pool_family": "claude",
+                "resets_at": resets_at.isoformat(),
+                "reason": reason,
+                "created_at": now.isoformat(),
+                "source": "agent-reported",
+                "evidence": str(path),
+                "evidence_provider": raw_provider,
+                "evidence_model": raw_model,
+                "refusal_kind": "monthly_spend_limit",
+                "scope": "organization",
+            }
+            if org:
+                entry["organization"] = org
+            found[key] = (event, entry)
+            continue
         if not any(marker in low for marker in _EXHAUSTED_MARKERS) and _SPEND_LIMIT_MARKER not in low:
             zai_limit = parse_zai_usage_limit(text)
             if zai_limit is None:
@@ -238,7 +371,7 @@ def scan_paseo_quota_refusals(
                 continue  # already reset; a fresh collector reading wins
             # Pi is a transport: pi + zai/glm-* must exhaust zai's 5h window,
             # not a residual pi pool (review F1, 2026-11-12).
-            provider, _mapped = refusal_target(_provider_of(doc) or "zai", _model_of(doc))
+            provider, _mapped = refusal_target(raw_provider or "zai", raw_model)
             family = span_family
             event = _event_time(doc) or now
             key = (provider, family)
@@ -258,15 +391,17 @@ def scan_paseo_quota_refusals(
                     "created_at": now.isoformat(),
                     "source": "agent-reported",
                     "evidence": str(path),
+                    "evidence_provider": raw_provider,
+                    "evidence_model": raw_model,
                 },
             )
             continue
         if any(marker in low for marker in _THROTTLE_MARKERS):
             continue  # a short rate limit is never an exhausted pool
-        provider = _provider_of(doc)
+        provider = raw_provider
         if not provider:
             continue
-        mapped_provider, mapped_family = refusal_target(provider, _model_of(doc))
+        mapped_provider, mapped_family = refusal_target(provider, raw_model)
         if _SPEND_LIMIT_MARKER in low:
             # OpenAI platform enforced spend limit: no reset in the text — the
             # block stands until the operator raises the limit. Flip the
@@ -303,6 +438,8 @@ def scan_paseo_quota_refusals(
                 "created_at": now.isoformat(),
                 "source": "agent-reported",
                 "evidence": str(path),
+                "evidence_provider": raw_provider,
+                "evidence_model": raw_model,
             },
         )
     ordered = sorted(found.values(), key=lambda pair: pair[0], reverse=True)
@@ -390,7 +527,7 @@ def scan_antigravity_capacity(
     }
 
 
-def paseo_note_evidence_gone(evidence: str) -> bool:
+def paseo_note_evidence_gone(evidence: str, *, note: Mapping[str, Any] | None = None) -> bool:
     """True when a note's Paseo evidence file no longer shows the refusal.
 
     The evidence file is the daemon's per-agent state: when the agent's next
@@ -409,10 +546,24 @@ def paseo_note_evidence_gone(evidence: str) -> bool:
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        if (
+            note is not None
+            and note.get("refusal_kind") == "monthly_spend_limit"
+            and parse_dt(note.get("resets_at")) is not None
+        ):
+            return False  # deleting/archiving a tab does not prove a dated spend limit reset
         return True  # evidence deleted or unreadable: the refusal no longer stands
-    if not isinstance(doc, dict) or str(doc.get("lastStatus") or "") != "error":
+    if not isinstance(doc, dict):
         return True
-    text = str(doc.get("lastError") or "").casefold()
+    if note is not None and not _same_refused_route(doc, note):
+        return False  # moving the agent to another provider/model is not recovery
+    status = str(doc.get("lastStatus") or "")
+    if status == "closed" and note is not None and note.get("refusal_kind") == "monthly_spend_limit":
+        return False
+    if status != "error":
+        return True
+    raw_text = str(doc.get("lastError") or "")
+    text = raw_text.casefold()
     if not text:
         return True
     # 1308 is quota ("usage limit reached ... reset at"), not the 1302
@@ -421,7 +572,8 @@ def paseo_note_evidence_gone(evidence: str) -> bool:
     refusal_standing = (
         any(marker in text for marker in _EXHAUSTED_MARKERS)
         or _SPEND_LIMIT_MARKER in text
-        or parse_zai_usage_limit(text) is not None
+        or parse_zai_usage_limit(raw_text) is not None
+        or parse_anthropic_spend_limit(raw_text) is not None
     ) and not any(marker in text for marker in _THROTTLE_MARKERS)
     return not refusal_standing
 

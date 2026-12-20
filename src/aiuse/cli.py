@@ -698,7 +698,7 @@ def _main_inner(argv: list[str] | None = None) -> int:
     credit_overrides = load_overrides(config)
     snap_dict = enrich_snapshot(
         snapshot.to_dict(),
-        notes=load_active_notes(),
+        notes=load_active_notes(config=config),
         client_limits=load_client_limits(config),
         check_frozen=True,
         credit_overrides=credit_overrides,
@@ -1338,7 +1338,7 @@ def _run_available(args: argparse.Namespace) -> int:
     except (TypeError, ValueError):
         threshold = FRESH_THRESHOLD_SECONDS_DEFAULT
 
-    notes = load_active_notes()
+    notes = load_active_notes(config=config)
     source = "cache"
     snap_dict: dict[str, Any] | None = None
     latest = snapshot_dir() / "latest.json"

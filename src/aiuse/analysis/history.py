@@ -196,7 +196,7 @@ def save_snapshot(
         )
     snap_dict = enrich_snapshot(
         raw_snapshot,
-        notes=load_active_notes(),
+        notes=load_active_notes(config=config),
         client_limits=load_client_limits(config),
         check_frozen=True,
         credit_overrides=credit_overrides,

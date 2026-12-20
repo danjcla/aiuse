@@ -1181,6 +1181,36 @@ def credit_organization_name(config: Any, provider: str = "omp") -> str | None:
     return None
 
 
+def pi_anthropic_organization_name(config: Any) -> str | None:
+    """Anthropic Console organization backing Pi's direct ``anthropic/*`` route.
+
+    Guards mapping Pi ``anthropic/*`` organization spend-limit refusals onto
+    ``omp`` / ``claude`` (legacy internal ID for ``claude-api``): without
+    proven shared-organization evidence the refusal is left unmapped. Checks
+    ``[credits.pi]`` first, then ``[credits.omp] pi_anthropic_organization`` or
+    ``pi_shared_organization = true``.
+    """
+    if not isinstance(config, Mapping):
+        return None
+    credits = config.get("credits")
+    if not isinstance(credits, Mapping):
+        return None
+    pi_meta = credits.get("pi")
+    if isinstance(pi_meta, Mapping):
+        for key in ("anthropic_organization", "organization", "organization_name", "org", "org_name"):
+            raw = pi_meta.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    omp_meta = credits.get("omp")
+    if isinstance(omp_meta, Mapping):
+        raw = omp_meta.get("pi_anthropic_organization")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        if omp_meta.get("pi_shared_organization") is True:
+            return credit_organization_name(dict(config), "omp")
+    return None
+
+
 def organization_names_match(expected: str, observed: str | None) -> bool:
     """Case-insensitive match after collapsing whitespace."""
 

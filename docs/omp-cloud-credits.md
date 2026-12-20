@@ -139,6 +139,34 @@ widget detail sections, which can carry subscription grant amounts and expiry.
 Older or incomplete snapshots can still trigger the guarded live
 `claudeplatform` query. `[disabled_services] omp` skips the row.
 
+## Organization monthly spend caps
+
+Anthropic enforces calendar-month organization spend caps independently of the
+promotional grant balance and expiry. When a Console org hits its cap, requests
+return HTTP 400 `invalid_request_error` with
+`"You have reached your specified API usage limits. You will regain access on YYYY-MM-DD at HH:MM UTC."`
+(or `"specified workspace API usage limits"` for a workspace-only cap).
+
+- An organization spend-limit refusal recorded by a Pi `anthropic/*` agent marks
+  the matching `claude-api` pool (which still uses `aiuse`'s legacy internal
+  provider ID `omp` and family `claude`; the `omp` CLI itself is retired in
+  favor of Pi) unavailable while preserving the grant's measured `balance_usd`,
+  `headroom_percent`, and expiry `resets_at`.
+- `available_at` uses the note's earlier spend-limit reset when the grant itself
+  is not measured depleted (for example, resetting Jan 1 UTC even when the grant
+  expires Jan 8). Both automatic refusal notes and manual
+  `aiuse note-exhausted omp --family claude --resets-at ...` notes follow this
+  rule.
+- Mapping a Pi `anthropic/*` refusal onto the `claude-api` pool requires shared
+  organization evidence: either non-secret org metadata on the agent record or
+  `[credits.pi] anthropic_organization` (or `[credits.omp] pi_anthropic_organization`
+  / `pi_shared_organization = true`). Without it, the refusal is left unmapped.
+- Workspace-only refusals (`specified workspace API usage limits`) do not block
+  organization-wide `claude-api` pools without a verified workspace binding.
+- Moving the agent to another provider or Pi model namespace does not clear the
+  note; only a subsequent run on the refused route (or the reset timestamp
+  passing) does.
+
 ## Related
 
 - [Monthly API credits (Help Center)](https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-and-team-plans)

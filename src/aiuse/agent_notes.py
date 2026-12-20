@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,11 @@ def write_note(
     refusal_kind: str | None = None,
     operator_action_required: bool = False,
     usable_now: bool | None = None,
+    organization: str | None = None,
+    scope: str | None = None,
+    workspace: str | None = None,
+    evidence_provider: str | None = None,
+    evidence_model: str | None = None,
 ) -> Path:
     directory = notes_dir()
     directory.mkdir(parents=True, exist_ok=True)
@@ -82,6 +88,16 @@ def write_note(
         payload["operator_action_required"] = True
     if usable_now is not None:
         payload["usable_now"] = usable_now
+    if organization:
+        payload["organization"] = organization
+    if scope:
+        payload["scope"] = scope
+    if workspace:
+        payload["workspace"] = workspace
+    if evidence_provider:
+        payload["evidence_provider"] = evidence_provider
+    if evidence_model:
+        payload["evidence_model"] = evidence_model
     path = directory / f"{slug}.json"
     tmp = directory / f".{slug}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -105,6 +121,7 @@ def load_active_notes(
     now: datetime | None = None,
     prune: bool = True,
     discover_acp: bool = True,
+    config: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """All unexpired notes; expired note files are removed (advisory expiry).
 
@@ -149,7 +166,7 @@ def load_active_notes(
             # is not held out by yesterday's error (2026-11-12 goal: refusal
             # beats the reading only until reset or probe).
             evidence = note.get("evidence")
-            if prune and isinstance(evidence, str) and paseo_note_evidence_gone(evidence):
+            if prune and isinstance(evidence, str) and paseo_note_evidence_gone(evidence, note=note):
                 try:
                     entry.unlink()
                 except OSError:
@@ -161,7 +178,7 @@ def load_active_notes(
         from aiuse.quota_refusals import scan_acp_quota_refusals
 
         known = {(str(n.get("provider") or ""), n.get("pool_family")) for n in notes}
-        for refusal in [*scan_acp_quota_refusals(now=now), *scan_paseo_quota_refusals(now=now)]:
+        for refusal in [*scan_acp_quota_refusals(now=now), *scan_paseo_quota_refusals(now=now, config=config)]:
             key = (str(refusal.get("provider") or ""), refusal.get("pool_family"))
             if key in known:
                 continue
@@ -179,6 +196,11 @@ def load_active_notes(
                 refusal_kind=refusal.get("refusal_kind"),
                 operator_action_required=bool(refusal.get("operator_action_required")),
                 usable_now=refusal.get("usable_now"),
+                organization=refusal.get("organization"),
+                scope=refusal.get("scope"),
+                workspace=refusal.get("workspace"),
+                evidence_provider=refusal.get("evidence_provider"),
+                evidence_model=refusal.get("evidence_model"),
             )
             notes.append(refusal)
             known.add(key)

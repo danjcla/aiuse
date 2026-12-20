@@ -469,6 +469,34 @@ def _is_blocked_note(note: Mapping[str, Any]) -> bool:
     )
 
 
+def _window_measured_depleted(window: Mapping[str, Any]) -> bool:
+    """True when the window's own measurement or projection is below ``NEAR_EMPTY_BELOW``."""
+    rem = window_remaining(window)
+    if rem is not None and rem < NEAR_EMPTY_BELOW:
+        return True
+    projected = window.get("projected_remaining_percent")
+    return isinstance(projected, (int, float)) and not isinstance(projected, bool) and projected < NEAR_EMPTY_BELOW
+
+
+def _depleted_window_reset(window: Mapping[str, Any]) -> datetime | None:
+    """Reset clock governing a depleted window's ``available_at``.
+
+    An agent-reported note can close a window whose grant still has balance
+    (for example a monthly spend cap resetting Jan 1 while the grant expires
+    Jan 8). When the window is not measured depleted, the note's reset governs;
+    when both apply, the later reset governs (or ``None`` if the depleted
+    window itself has no reset).
+    """
+    own_reset = parse_dt(window.get("resets_at"))
+    reported = window.get("agent_reported")
+    reported_reset = parse_dt(reported.get("resets_at")) if isinstance(reported, Mapping) else None
+    if window.get("state_source") == "agent-reported" and reported_reset is not None:
+        if not _window_measured_depleted(window):
+            return reported_reset
+        return None if own_reset is None else max(own_reset, reported_reset)
+    return own_reset
+
+
 def _apply_note_to_window(window: dict[str, Any], note: Mapping[str, Any]) -> bool:
     blocked = _is_blocked_note(note)
     target_state = "blocked" if blocked else "exhausted"
@@ -482,10 +510,12 @@ def _apply_note_to_window(window: dict[str, Any], note: Mapping[str, Any]) -> bo
         "resets_at": note.get("resets_at"),
         "reason": note.get("reason"),
     }
+    for meta_key in ("refusal_kind", "scope", "organization"):
+        if note.get(meta_key):
+            reported[meta_key] = note[meta_key]
     if blocked:
         if note.get("refusal_kind"):
             window["refusal_kind"] = note["refusal_kind"]
-            reported["refusal_kind"] = note["refusal_kind"]
         if note.get("operator_action_required"):
             window["operator_action_required"] = True
             reported["operator_action_required"] = True
@@ -549,8 +579,29 @@ def _note_family(note: Mapping[str, Any], provider: str, reported: set[str]) -> 
     return family
 
 
+def _note_scope_matches_account(note: Mapping[str, Any], provider: str, account: Mapping[str, Any] | None) -> bool:
+    """Enforce optional workspace/organization scope attached to a refusal note."""
+    del provider
+    if str(note.get("scope") or "").strip().casefold() == "workspace":
+        note_ws = str(note.get("workspace") or "").strip()
+        if not note_ws or account is None:
+            return False
+        acct_ws = account.get("console_workspace") or account.get("workspace")
+        return isinstance(acct_ws, str) and bool(acct_ws.strip()) and acct_ws.strip().casefold() == note_ws.casefold()
+    org = note.get("organization")
+    if isinstance(org, str) and org.strip():
+        if account is None:
+            return False
+        from aiuse.config import omp_organization_label, organization_names_match
+
+        return organization_names_match(org.strip(), omp_organization_label(account))
+    return True
+
+
 def _note_matches_account(note: Mapping[str, Any], provider: str, account: Mapping[str, Any]) -> bool:
     if str(note.get("provider") or "") != provider:
+        return False
+    if not _note_scope_matches_account(note, provider, account):
         return False
     windows = account.get("windows") or []
     family = _note_family(note, provider, _account_reported_families(account, windows))
@@ -562,9 +613,15 @@ def _note_matches_account(note: Mapping[str, Any], provider: str, account: Mappi
 
 
 def _note_matches(
-    note: Mapping[str, Any], provider: str, window: Mapping[str, Any], reported: set[str] | None = None
+    note: Mapping[str, Any],
+    provider: str,
+    window: Mapping[str, Any],
+    reported: set[str] | None = None,
+    account: Mapping[str, Any] | None = None,
 ) -> bool:
     if str(note.get("provider") or "") != provider:
+        return False
+    if not _note_scope_matches_account(note, provider, account):
         return False
     family = _note_family(note, provider, reported if reported is not None else {str(window.get("pool_family"))})
     if not family:
@@ -631,7 +688,7 @@ def enrich_account(
     reported_families = _account_reported_families(account, windows)
     for note in notes or []:
         for window in windows:
-            if _note_matches(note, provider, window, reported_families):
+            if _note_matches(note, provider, window, reported_families, account=account):
                 _apply_note_to_window(window, note)
     read_at = parse_dt(account.get("collected_at") or collected_at)
     for window in windows:
@@ -694,7 +751,7 @@ def enrich_account(
         account["binding_window"] = None
         account["binding_headroom_percent"] = None
 
-    depleted_resets = [parse_dt(w.get("resets_at")) for w in applicable if window_depleted(w)]
+    depleted_resets = [_depleted_window_reset(w) for w in applicable if window_depleted(w)]
     reset_times = [t for t in depleted_resets if t is not None]
     if blocked_note is not None:
         account["available_at"] = None
@@ -1509,7 +1566,7 @@ def _unavailable_detail(
     depleted = [w for w in windows + ceiling if window_depleted(w)]
     dated: list[tuple[datetime, str]] = []
     for window in depleted:
-        reset = parse_dt(window.get("resets_at"))
+        reset = _depleted_window_reset(window)
         if reset is not None:
             dated.append((reset, str(window.get("label") or "")))
     if gate:
@@ -1528,7 +1585,7 @@ def _unavailable_detail(
         reason = "rate_gated"
     else:
         reason = "no_reading"
-    undated = [w for w in depleted if parse_dt(w.get("resets_at")) is None]
+    undated = [w for w in depleted if _depleted_window_reset(w) is None]
     if undated:
         # A depleted window with no reset time decides when the pool is back
         # (never): available_at is null and this is the window to blame.
@@ -1655,11 +1712,11 @@ def pool_entries(
                 usable = True
             else:
                 usable = False
-            depleted_resets = [parse_dt(w.get("resets_at")) for w in windows if window_depleted(w)]
+            depleted_resets = [_depleted_window_reset(w) for w in windows if window_depleted(w)]
             resets = [t for t in depleted_resets if t is not None]
             # A depleted window (own or ceiling) with no parseable reset: unknown.
             undated_depleted = len(resets) < len(depleted_resets) or any(
-                window_depleted(w) and parse_dt(w.get("resets_at")) is None for w in ceiling
+                window_depleted(w) and _depleted_window_reset(w) is None for w in ceiling
             )
             ceiling_resets = [parse_dt(w.get("resets_at")) for w in ceiling if w.get("resets_at")]
             ceiling_resets = [t for t in ceiling_resets if t is not None]
