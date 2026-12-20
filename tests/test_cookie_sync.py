@@ -555,7 +555,7 @@ def test_ingest_handles_fifo_non_utf8_and_nested_json(tmp_path: Path, monkeypatc
 
     (drop / "grok.json").write_text('{"schema":1}')
 
-    def _raise_recursion(_raw: str):
+    def _raise_recursion(_raw: str, **_kwargs: object):
         raise RecursionError(secret)
 
     monkeypatch.setattr(cs.json, "loads", _raise_recursion)
@@ -623,3 +623,206 @@ def test_run_sync_cookies_command_keyboard_interrupt_and_bad_drop_dir(monkeypatc
 
     assert cs.run_sync_cookies_command(["ingest", "--drop-dir", "  ~/bad"]) == 1
     assert "could not ingest cookie drops" in capsys.readouterr().err
+
+
+def test_cursor_cookie_rejects_pipe_only_and_empty_sub():
+    for bad_sub in ("", "|", "|||"):
+        with pytest.raises(cs.CookieSyncError, match="user id"):
+            cs.cursor_cookie_from_token(_jwt({"sub": bad_sub, "exp": time.time() + 3600}))
+
+
+def test_extract_grok_rejects_non_string_and_invalid_profile(monkeypatch):
+    monkeypatch.setattr(cs, "_is_macos", lambda: True)
+    monkeypatch.setitem(sys.modules, "browser_cookie3", SimpleNamespace(chrome=lambda **_k: []))
+    for bad_profile in (123, "", "a/b", "..", "-Default"):
+        with pytest.raises(cs.CookieSyncError, match="Chrome profile"):
+            cs.extract_grok(profile=bad_profile)
+
+    monkeypatch.setattr(cs, "_chrome_profiles", lambda: [123])
+    with pytest.raises(cs.CookieSyncError, match="Chrome profile"):
+        cs.extract_grok(profile=None)
+
+
+def test_chrome_profiles_and_cookie_file_reject_parent_symlinks_and_oserror(tmp_path: Path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "Cookies").write_text("outside")
+    (outside / "Network").mkdir()
+    (outside / "Network" / "Cookies").write_text("outside-net")
+
+    root = tmp_path / "chrome"
+    root.mkdir()
+    monkeypatch.setattr(cs, "_chrome_root", lambda: root)
+
+    # Symlinked profile directory must be skipped and rejected.
+    (root / "Default").symlink_to(outside)
+    assert cs._chrome_cookie_file("Default") is None
+    assert cs._chrome_profiles() == []
+
+    # Real profile directory with symlinked Network subdirectory must skip Network/Cookies.
+    prof1 = root / "Profile 1"
+    prof1.mkdir()
+    (prof1 / "Network").symlink_to(outside / "Network")
+    assert cs._chrome_profiles() == ["Profile 1"]
+    assert cs._chrome_cookie_file("Profile 1") is None
+
+    # Real Cookies file inside real profile directory succeeds.
+    real_cookies = prof1 / "Cookies"
+    real_cookies.write_text("ok")
+    assert cs._chrome_cookie_file("Profile 1") == real_cookies
+
+    # Symlinked Chrome root must be rejected.
+    root_link = tmp_path / "chrome-link"
+    root_link.symlink_to(root)
+    monkeypatch.setattr(cs, "_chrome_root", lambda: root_link)
+    assert cs._chrome_profiles() == []
+    assert cs._chrome_cookie_file("Profile 1") is None
+
+    # OSError from iterdir returns [] cleanly.
+    monkeypatch.setattr(cs, "_chrome_root", lambda: root)
+
+    def _boom_iterdir(_self: Path):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "iterdir", _boom_iterdir)
+    assert cs._chrome_profiles() == []
+
+
+def test_grok_header_caps_length_and_skips_out_of_range_finite_expiry():
+    secret = "S" * (cs._MAX_HEADER + 100)
+    with pytest.raises(cs.CookieSyncError, match="maximum allowed size") as exc_info:
+        cs.grok_header_from_jar(
+            [SimpleNamespace(domain=".grok.com", name="sso", value=secret, expires=2000000000)],
+            now=1000.0,
+        )
+    assert secret not in str(exc_info.value)
+
+    half = "A" * (cs._MAX_HEADER // 2 + 50)
+    with pytest.raises(cs.CookieSyncError, match="maximum allowed size"):
+        cs.grok_header_from_jar(
+            [
+                SimpleNamespace(domain=".grok.com", name="sso", value=half, expires=2000000000),
+                SimpleNamespace(domain=".grok.com", name="sso-rw", value=half, expires=2000000000),
+            ],
+            now=1000.0,
+        )
+
+    assert (
+        cs.grok_header_from_jar(
+            [SimpleNamespace(domain=".grok.com", name="sso", value="v", expires=1e308)],
+            now=1000.0,
+        )
+        is None
+    )
+    assert cs.grok_header_from_jar(
+        [
+            SimpleNamespace(domain=".grok.com", name="sso", value="bad", expires=1e308),
+            SimpleNamespace(domain=".grok.com", name="sso-rw", value="good", expires=2000000000),
+        ],
+        now=1000.0,
+    ) == ("sso-rw=good", 2000000000.0)
+
+
+def test_strict_json_rejects_duplicate_keys_and_nonfinite_everywhere(tmp_path: Path, monkeypatch, capsys):
+    secret = "SUPERSECRETVALUE123"
+    # 1. _jwt_payload / cursor_cookie_from_token
+    for raw_payload in (
+        f'{{"sub":"auth0|u1","exp":2000000000,"exp":1,"note":"{secret}"}}',
+        f'{{"sub":"auth0|u1","exp":NaN,"note":"{secret}"}}',
+        f'{{"sub":"auth0|u1","exp":Infinity,"note":"{secret}"}}',
+    ):
+        seg = base64.urlsafe_b64encode(raw_payload.encode()).decode().rstrip("=")
+        with pytest.raises(cs.CookieSyncError, match="JSON contains") as exc_info:
+            cs.cursor_cookie_from_token(f"hdr.{seg}.{secret}")
+        assert secret not in str(exc_info.value)
+
+    # 2. _record_status preserves existing file on duplicate keys / non-finite constants
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    status = cs.status_path()
+    status.parent.mkdir(parents=True)
+    for bad_json in (
+        '{"cursor":{"applied_at":"a"},"cursor":{"applied_at":"b"}}',
+        '{"cursor":{"applied_at":"a","extra":NaN}}',
+    ):
+        status.write_text(bad_json)
+        with pytest.raises(cs.CookieSyncError, match="JSON contains"):
+            cs._record_status("grok", {"applied_at": "2026-12-01T00:00:00Z"})
+        assert status.read_text() == bad_json
+
+    # 3. ingest rejects duplicate keys / non-finite drop files without leaking secrets
+    drop = tmp_path / "drop"
+    drop.mkdir()
+    dup_drop = f'{{"schema":1,"provider":"grok","provider":"grok","cookie_header":"sso={secret}"}}'
+    nan_drop = f'{{"schema":1,"provider":"grok","cookie_header":"sso={secret}","extra":NaN}}'
+    for bad_drop in (dup_drop, nan_drop):
+        (drop / "grok.json").write_text(bad_drop)
+        results = cs.ingest(drop)
+        assert results["grok"].startswith("failed: CookieSyncError: JSON contains")
+        assert secret not in results["grok"]
+        assert not (drop / "grok.json").exists()
+
+    # 4. run_status rejects duplicate keys / non-finite status files
+    for bad_json in (
+        '{"grok":{"applied_at":"a"},"grok":{"applied_at":"b"}}',
+        '{"grok":{"applied_at":"a","extra":Infinity}}',
+    ):
+        status.write_text(bad_json)
+        assert cs.run_sync_cookies_command(["status"]) == 1
+        assert "could not read cookie sync status (CookieSyncError)" in capsys.readouterr().err
+
+
+def test_record_status_preserves_existing_on_oversized_nonregular_oserror_and_recovers_corrupt(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    status = cs.status_path()
+    status.parent.mkdir(parents=True)
+
+    # Oversized status file must raise CookieSyncError without overwriting.
+    oversized = "x" * (cs._MAX_STATUS_BYTES + 1)
+    status.write_text(oversized)
+    with pytest.raises(cs.CookieSyncError, match="maximum allowed size"):
+        cs._record_status("grok", {"applied_at": "2026-12-01T00:00:00Z"})
+    assert status.read_text() == oversized
+
+    # Non-UTF-8 status file must raise CookieSyncError without overwriting.
+    status.write_bytes(b"\xff\xfe")
+    with pytest.raises(cs.CookieSyncError, match="UTF-8"):
+        cs._record_status("grok", {"applied_at": "2026-12-01T00:00:00Z"})
+    assert status.read_bytes() == b"\xff\xfe"
+
+    # Non-regular status file (FIFO) must raise CookieSyncError.
+    status.unlink()
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(status)
+        with pytest.raises(cs.CookieSyncError, match="not a regular file"):
+            cs._record_status("grok", {"applied_at": "2026-12-01T00:00:00Z"})
+        status.unlink()
+
+    # Corrupt JSON still recovers cleanly.
+    status.write_text("{corrupt")
+    cs._record_status("grok", {"applied_at": "2026-12-01T00:00:00Z"})
+    assert json.loads(status.read_text()) == {"grok": {"applied_at": "2026-12-01T00:00:00Z"}}
+
+    # OSError while reading existing status file raises CookieSyncError without overwriting.
+    original = status.read_text()
+
+    def _raise_perm(_path: Path, _max_bytes: int) -> str:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(cs, "_read_bounded_regular", _raise_perm)
+    with pytest.raises(cs.CookieSyncError, match="PermissionError"):
+        cs._record_status("cursor", {"applied_at": "2026-12-02T00:00:00Z"})
+    assert status.read_text() == original
+
+
+def test_run_ingest_fails_closed_on_explicit_empty_drop_dir(tmp_path: Path, monkeypatch, capsys):
+    env_drop = tmp_path / "env-drop"
+    env_drop.mkdir()
+    monkeypatch.setenv("AIUSE_COOKIE_DROP", str(env_drop))
+
+    assert cs.run_sync_cookies_command(["ingest", "--drop-dir", ""]) == 1
+    assert "could not ingest cookie drops" in capsys.readouterr().err
+
+    assert cs.run_sync_cookies_command(["ingest"]) == 0
+    assert "no pending cookie drops" in capsys.readouterr().out

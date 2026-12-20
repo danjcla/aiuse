@@ -200,6 +200,19 @@ def status_path() -> Path:
 # --------------------------------------------------------------------------- helpers
 
 
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise CookieSyncError("JSON contains duplicate keys")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonfinite(_value: str) -> Any:
+    raise CookieSyncError("JSON contains non-finite number")
+
+
 def _jwt_payload(token: str) -> dict[str, Any]:
     if not isinstance(token, str):
         raise CookieSyncError("token is not a JWT")
@@ -210,7 +223,13 @@ def _jwt_payload(token: str) -> dict[str, Any]:
         raise CookieSyncError("token is not a JWT")
     seg = parts[1] + "=" * (-len(parts[1]) % 4)
     try:
-        data = json.loads(base64.urlsafe_b64decode(seg))
+        data = json.loads(
+            base64.urlsafe_b64decode(seg),
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+        )
+    except CookieSyncError:
+        raise
     except (ValueError, TypeError, RecursionError) as exc:
         raise CookieSyncError("token payload is not valid JSON") from exc
     if not isinstance(data, dict):
@@ -245,7 +264,8 @@ def cursor_cookie_from_token(token: str, *, now: float | None = None) -> tuple[s
         raise CookieSyncError("Cursor token lacks sub/exp claims")
     exp_f = float(exp)
     _iso(exp_f)
-    user_id = [p for p in sub.split("|") if p][-1] if sub else ""
+    sub_parts = [p for p in sub.split("|") if p]
+    user_id = sub_parts[-1] if sub_parts else ""
     if not re.fullmatch(r"[A-Za-z0-9._-]+", user_id):
         raise CookieSyncError("Cursor token has an unexpected user id")
     current = float(now) if now is not None else time.time()
@@ -279,15 +299,14 @@ def extract_cursor() -> dict[str, Any]:
     return {"provider": "cursor", "cookie_header": header, "expires_at": _iso(exp), "source": "keychain:cursor-agent"}
 
 
-def _chrome_profiles() -> list[str]:
-    root = _chrome_root()
-    if not root.is_dir():
-        return []
-    names = [p.name for p in root.iterdir() if p.is_dir() and (p.name == "Default" or p.name.startswith("Profile "))]
-    return sorted(names)
+def _is_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except OSError:
+        return False
 
 
-def _chrome_cookie_file(profile: str) -> Path | None:
+def _validate_chrome_profile(profile: object) -> str:
     if (
         not isinstance(profile, str)
         or not profile
@@ -297,11 +316,43 @@ def _chrome_cookie_file(profile: str) -> Path | None:
         or profile == "."
         or profile.startswith("-")
         or _has_control_chars(profile)
+        or Path(profile).name != profile
     ):
         raise CookieSyncError("Chrome profile must be a directory name such as Default or 'Profile 1'")
+    return profile
+
+
+def _chrome_profiles() -> list[str]:
     root = _chrome_root()
-    for rel in ("Network/Cookies", "Cookies"):
-        f = root / profile / rel
+    if not _is_real_dir(root):
+        return []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    names = [p.name for p in entries if (p.name == "Default" or p.name.startswith("Profile ")) and _is_real_dir(p)]
+    return sorted(names)
+
+
+def _chrome_cookie_file(profile: str) -> Path | None:
+    safe_profile = _validate_chrome_profile(profile)
+    root = _chrome_root()
+    if not _is_real_dir(root):
+        return None
+    profile_dir = root / safe_profile
+    if not _is_real_dir(profile_dir):
+        return None
+    for rel in (("Network", "Cookies"), ("Cookies",)):
+        cur = profile_dir
+        ok = True
+        for part in rel[:-1]:
+            cur = cur / part
+            if not _is_real_dir(cur):
+                ok = False
+                break
+        if not ok:
+            continue
+        f = cur / rel[-1]
         try:
             st = f.lstat()
         except OSError:
@@ -337,6 +388,10 @@ def grok_header_from_jar(jar: Any, *, now: float | None = None) -> tuple[str, fl
             if not _is_finite_number(raw_expires):
                 continue
             exp_val = float(raw_expires)
+            try:
+                _iso(exp_val)
+            except CookieSyncError:
+                continue
             if exp_val > 0 and exp_val < cutoff:
                 continue
         if (
@@ -358,7 +413,10 @@ def grok_header_from_jar(jar: Any, *, now: float | None = None) -> tuple[str, fl
             sso_exp.append(exp_val)
     if not ({"sso", "sso-rw"} & names):
         return None
-    return "; ".join(pairs), (min(sso_exp) if sso_exp else None)
+    header = "; ".join(pairs)
+    if len(header) > _MAX_HEADER:
+        raise CookieSyncError("Grok cookie header exceeds maximum allowed size")
+    return header, (min(sso_exp) if sso_exp else None)
 
 
 def extract_grok(profile: str | None = None) -> dict[str, Any]:
@@ -368,22 +426,21 @@ def extract_grok(profile: str | None = None) -> dict[str, Any]:
         import browser_cookie3
     except ImportError as exc:
         raise CookieSyncError("browser-cookie3 is not installed; install the chrome-refresh extra") from exc
-    candidates = [profile] if profile else _chrome_profiles()
+    candidates = [_validate_chrome_profile(profile)] if profile is not None else _chrome_profiles()
     found: list[tuple[float, str, str, float | None]] = []
     for name in candidates:
-        if not name or Path(name).name != name or name in {".", ".."}:
-            raise CookieSyncError("Chrome profile must be a directory name such as Default or 'Profile 1'")
-        cookie_file = _chrome_cookie_file(name)
+        safe_name = _validate_chrome_profile(name)
+        cookie_file = _chrome_cookie_file(safe_name)
         if cookie_file is None:
             continue
         try:
             jar = browser_cookie3.chrome(cookie_file=str(cookie_file), domain_name="grok.com")
         except Exception as exc:  # noqa: BLE001 - library error text can include paths, never values
-            raise CookieSyncError(f"could not read Chrome profile {name!r} ({exc.__class__.__name__})") from exc
+            raise CookieSyncError(f"could not read Chrome profile {safe_name!r} ({exc.__class__.__name__})") from exc
         got = grok_header_from_jar(jar)
         if got:
             header, exp = got
-            found.append((exp or 0.0, name, header, exp))
+            found.append((exp or 0.0, safe_name, header, exp))
     if not found:
         raise CookieSyncError("no grok.com session in Chrome; sign in at https://grok.com in the intended profile")
     # Prefer an explicit profile; otherwise the longest-lived session.  Several
@@ -669,16 +726,22 @@ def _shred(path: Path) -> None:
 def _record_status(provider: str, entry: dict[str, Any]) -> None:
     path = status_path()
     try:
-        raw = _read_bounded_regular(path, _MAX_STATUS_BYTES)
-        loaded: Any = json.loads(raw)
+        raw: str | None = _read_bounded_regular(path, _MAX_STATUS_BYTES)
     except FileNotFoundError:
-        loaded = {}
-    except CookieSyncError as exc:
-        if "symlink" in str(exc) or "regular file" in str(exc):
-            raise
-        loaded = {}
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        loaded = {}
+        raw = None
+    except OSError as exc:
+        raise CookieSyncError(f"could not read status file ({exc.__class__.__name__})") from exc
+    if raw is None:
+        loaded: Any = {}
+    else:
+        try:
+            loaded = json.loads(
+                raw,
+                object_pairs_hook=_unique_json_pairs,
+                parse_constant=_reject_nonfinite,
+            )
+        except (ValueError, RecursionError):
+            loaded = {}
     current = loaded if isinstance(loaded, dict) else {}
     current[provider] = entry
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -755,7 +818,13 @@ def ingest(directory: Path | str | os.PathLike[str] | None = None, *, codexbar: 
             _shred(path)
             continue
         try:
-            payload = validate_payload(json.loads(raw))
+            payload = validate_payload(
+                json.loads(
+                    raw,
+                    object_pairs_hook=_unique_json_pairs,
+                    parse_constant=_reject_nonfinite,
+                )
+            )
             if payload["provider"] != provider:
                 raise CookieSyncError("payload provider does not match file name")
             apply_cookie(provider, payload["cookie_header"], codexbar=codexbar)
@@ -791,7 +860,7 @@ def ingest_quietly() -> None:
 
 def run_ingest(args: argparse.Namespace) -> int:
     try:
-        results = ingest(args.drop_dir if args.drop_dir else None)
+        results = ingest(args.drop_dir)
     except CookieSyncError as exc:
         print(f"could not ingest cookie drops ({_sanitize_line(str(exc))})", file=sys.stderr)
         return 1
@@ -817,7 +886,11 @@ def run_status(_args: argparse.Namespace) -> int:
         print(f"could not read cookie sync status ({exc.__class__.__name__})", file=sys.stderr)
         return 1
     try:
-        data = json.loads(raw)
+        data = json.loads(
+            raw,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+        )
     except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError, CookieSyncError) as exc:
         print(f"could not read cookie sync status ({exc.__class__.__name__})", file=sys.stderr)
         return 1
