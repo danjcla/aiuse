@@ -484,11 +484,14 @@ def test_load_store_invalid_utf8_returns_empty(tmp_path):
 
 def test_write_store_mode_0600_atomic_and_ascii(tmp_path):
     path = tmp_path / "nested" / "gates.json"
-    store = {"schema_version": 1, "gates": {"omp": {"cleared_through": None, "evidence": [{"note": "café"}]}}}
+    store = {
+        "schema_version": 1,
+        "gates": {"omp": {"cleared_through": None, "evidence": [{"note": "quota hit — retry"}]}},
+    }
     assert rate_gates._write_store(store, path) is True
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
-    assert "caf\\u00e9" in path.read_text(encoding="ascii")
+    assert "\\u2014" in path.read_text(encoding="ascii")
     assert json.loads(path.read_text(encoding="utf-8")) == store
     assert list(path.parent.iterdir()) == [path]
 
