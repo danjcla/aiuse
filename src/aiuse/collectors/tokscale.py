@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import tempfile
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -30,20 +32,41 @@ def default_tokscale_cache_path() -> Path:
     return history.snapshot_dir().parent / "tokscale-usage-cache.json"
 
 
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        val = coerce_float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if val is None or not math.isfinite(val):
+        return None
+    return 0.0 if val == 0.0 else val
+
+
+def _safe_parse_dt(value: Any) -> datetime | None:
+    try:
+        return parse_dt(value)
+    except (OverflowError, ValueError):
+        return None
+
+
 def _read_tokscale_cache(
     cache_path: Path | str | None,
     max_age: float,
 ) -> tuple[Any, datetime] | None:
+    if not isinstance(max_age, (int, float)) or isinstance(max_age, bool) or not math.isfinite(max_age) or max_age <= 0:
+        return None
     path = Path(cache_path).expanduser() if cache_path else default_tokscale_cache_path()
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
-    fetched_at = parse_dt(data.get("fetched_at"))
+    fetched_at = _safe_parse_dt(data.get("fetched_at"))
     if not fetched_at:
         return None
     age = (utcnow() - fetched_at).total_seconds()
@@ -61,18 +84,34 @@ def _write_tokscale_cache(
     fetched_at: datetime,
 ) -> None:
     path = Path(cache_path).expanduser() if cache_path else default_tokscale_cache_path()
+    tmp: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".tmp.{os.getpid()}")
         data = {
             "schema_version": "1.0",
             "fetched_at": fetched_at.isoformat(),
             "payload": payload,
         }
-        tmp.write_text(json.dumps(data, default=str), encoding="utf-8")
+        encoded = json.dumps(data, default=str)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        tmp = Path(tmp_name)
+        try:
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+        except OSError:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(encoded)
         os.replace(tmp, path)
-    except OSError:
+        tmp = None
+    except (OSError, ValueError, TypeError):
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _parse_payload(payload: Any, *, cached_at: datetime | None = None) -> list[AccountUsage]:
@@ -97,14 +136,32 @@ def collect_tokscale(
         raise CollectorNotInstalled("tokscale not found on PATH")
 
     now = utcnow()
-    if use_cache and max_cache_age > 0:
+    cache_age_valid = (
+        isinstance(max_cache_age, (int, float))
+        and not isinstance(max_cache_age, bool)
+        and math.isfinite(max_cache_age)
+        and max_cache_age > 0
+    )
+    if use_cache and cache_age_valid:
         cached = _read_tokscale_cache(cache_path, max_cache_age)
         if cached is not None:
             payload, fetched_at = cached
             return _parse_payload(payload, cached_at=fetched_at)
 
-    gate_interval = max(0.0, min_interval)
-    with QueryGate("tokscale", min_interval=gate_interval, wait=min(timeout, 15.0)) as gate:
+    gate_interval = (
+        max(0.0, min_interval)
+        if isinstance(min_interval, (int, float)) and not isinstance(min_interval, bool) and math.isfinite(min_interval)
+        else 0.0
+    )
+    wait = (
+        min(timeout, 15.0)
+        if isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and math.isfinite(timeout)
+        and timeout > 0
+        else 15.0
+    )
+    with QueryGate("tokscale", min_interval=gate_interval, wait=wait) as gate:
         if gate.allowed:
             payload = run(["tokscale", "usage", "--json"], timeout=timeout)
             gate.record("tokscale", payload)
@@ -124,25 +181,30 @@ def _from_row(row: dict[str, Any], *, cached_at: datetime | None = None) -> Acco
     # Normalize for merge/dedupe with codexbar
     provider_key = provider.lower().replace(" ", "-")
 
+    raw_metrics = row.get("metrics")
+    metrics = raw_metrics if isinstance(raw_metrics, list) else []
     windows: list[QuotaWindow] = []
-    for m in row.get("metrics") or []:
+    for m in metrics:
         if not isinstance(m, dict):
             continue
-        used = coerce_float(m.get("used_percent"))
-        remaining = coerce_float(m.get("remaining_percent"))
+        used = _finite_float(m.get("used_percent"))
+        remaining = _finite_float(m.get("remaining_percent"))
         if remaining is None and used is not None:
-            remaining = max(0.0, 100.0 - used)
-        label = _metric_label(provider_key, str(m.get("label") or "unnamed quota"))
+            rem = max(0.0, 100.0 - used)
+            remaining = (0.0 if rem == 0.0 else rem) if math.isfinite(rem) else None
+        raw_label = str(m.get("label") or "")
+        label = _metric_label(provider_key, raw_label or "unnamed quota")
         if provider_key == "copilot" and not keep_copilot_report_window(label):
             continue
+        reset_description = m.get("remaining_label") if isinstance(m.get("remaining_label"), str) else None
         windows.append(
             QuotaWindow(
                 label=label,
                 used_percent=used,
                 remaining_percent=remaining,
-                window_minutes=_infer_window_minutes(provider_key, m.get("label", ""), label),
-                resets_at=parse_dt(m.get("resets_at")),
-                reset_description=m.get("remaining_label"),
+                window_minutes=_infer_window_minutes(provider_key, raw_label, label),
+                resets_at=_safe_parse_dt(m.get("resets_at")),
+                reset_description=reset_description,
                 raw=m,
             )
         )
@@ -165,11 +227,13 @@ def _from_row(row: dict[str, Any], *, cached_at: datetime | None = None) -> Acco
     if isinstance(reset_credits, dict) and reset_credits.get("available_count") is not None:
         notes.append(f"reset_credits={reset_credits['available_count']}")
 
+    account = row.get("email") if isinstance(row.get("email"), str) else None
+    plan = row.get("plan") if isinstance(row.get("plan"), str) else None
     return AccountUsage(
         source="tokscale",
         provider=provider_key,
-        account=row.get("email"),
-        plan=row.get("plan"),
+        account=account,
+        plan=plan,
         billing_kind=BillingKind.SUBSCRIPTION_WINDOW if windows else BillingKind.UNKNOWN,
         windows=windows,
         notes=notes,
