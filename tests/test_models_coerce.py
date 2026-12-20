@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
+from aiuse.collectors import codexbar
 from aiuse.models import coerce_float, coerce_int
 
 
@@ -125,3 +127,32 @@ def test_coerce_int_preserves_huge_exact_int() -> None:
 )
 def test_coerce_int_rejects_invalid_and_non_finite_values(value: Any) -> None:
     assert coerce_int(value) is None
+
+
+@pytest.mark.parametrize("minutes", [10**400, 10**308, 10**307])
+def test_without_placeholder_reset_handles_huge_window_minutes(minutes: int) -> None:
+    updated_at = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
+    resets_at = (updated_at + timedelta(minutes=300)).isoformat()
+    block = {
+        "usedPercent": 0.0,
+        "windowMinutes": minutes,
+        "resetsAt": resets_at,
+    }
+
+    result = codexbar._without_placeholder_reset(block, updated_at)
+
+    assert result == block
+    assert result["resetsAt"] == resets_at
+
+
+def test_without_placeholder_reset_drops_placeholder_timestamp() -> None:
+    updated_at = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
+    block = {
+        "usedPercent": 0.0,
+        "windowMinutes": 300,
+        "resetsAt": (updated_at + timedelta(minutes=300)).isoformat(),
+    }
+
+    result = codexbar._without_placeholder_reset(block, updated_at)
+
+    assert result == {"usedPercent": 0.0, "windowMinutes": 300}
