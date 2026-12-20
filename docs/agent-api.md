@@ -103,8 +103,9 @@ result with `isError: true` rather than a protocol error.
 is stale or `refresh: true` is passed, the tool runs a blocking live collect
 (external CLI subprocesses, network requests, and snapshot persistence when
 config allows). `--config` and `--timeout` apply as usual. While serving,
-`stdout` (fd 1) is redirected to `stderr` so stray prints or collector output
-cannot corrupt the JSON-RPC stream.
+`stdin` (fd 0) is redirected to `/dev/null` and `stdout` (fd 1) is redirected to
+`stderr` so collector subprocesses and stray prints cannot steal input from or
+corrupt the JSON-RPC stream.
 
 ### Host configuration
 

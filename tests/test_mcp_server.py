@@ -422,3 +422,202 @@ def test_stdio_subprocess_end_to_end(tmp_path: Path) -> None:
                 assert available.structuredContent["available"][0]["provider"] == "codex"
 
     anyio.run(_run)
+
+
+def test_cli_rejects_providers_with_mcp_serve_sample(capsys: pytest.CaptureFixture[str]) -> None:
+    for subcmd in ("mcp", "serve", "sample"):
+        code = cli_mod._main_inner([subcmd, "--providers", "codex"])
+        assert code == 2
+        assert "do not apply to serve, mcp, or sample" in capsys.readouterr().err
+
+
+def test_run_mcp_stdio_validates_max_age_and_timeout(capsys: pytest.CaptureFixture[str]) -> None:
+    for bad_age in (-1.0, float("nan"), float("inf"), float("-inf")):
+        assert mcp_server.run_mcp_stdio(max_age_seconds=bad_age) == 2
+        assert "--max-age" in capsys.readouterr().err
+
+    for bad_timeout in (0.0, -5.0, float("nan"), float("inf")):
+        assert mcp_server.run_mcp_stdio(timeout_override=bad_timeout) == 2
+        assert "--timeout" in capsys.readouterr().err
+
+
+def test_timeout_override_persists_across_config_reload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "[timeouts]\ndefault = 45\ncodexbar = 60\n[analysis]\nlearn_from_history = false\npersist_snapshots = false\n",
+        encoding="utf-8",
+    )
+    snap = Snapshot(collected_at=utcnow(), accounts=[])
+    seen_timeouts: list[dict[str, Any]] = []
+
+    def _capture_collect(cfg: dict[str, Any]) -> Snapshot:
+        seen_timeouts.append(dict(cfg.get("timeouts") or {}))
+        return snap
+
+    monkeypatch.setattr("aiuse.serve.run_collectors", _capture_collect)
+    monkeypatch.setattr("aiuse.serve.analyze_use_or_lose", lambda _s, _c: [])
+    monkeypatch.setattr("aiuse.serve.maybe_local_runtime_alerts", lambda *_a, **_k: [])
+    monkeypatch.setattr("aiuse.serve.should_persist_snapshots", lambda _c: False)
+    monkeypatch.setattr("aiuse.serve.load_recent_snapshots", lambda **_k: [])
+
+    initial_cfg = mcp_server.load_config(str(cfg_path))
+    state = mcp_server._McpServeState(
+        config=initial_cfg,
+        max_age_seconds=3600.0,
+        config_path=str(cfg_path),
+        timeout_override=7.5,
+    )
+    mcp_server.build_tool_payload(state, "suggest", refresh=True)
+    cfg_path.write_text(
+        "[timeouts]\ndefault = 90\n[analysis]\nlearn_from_history = false\npersist_snapshots = false\n",
+        encoding="utf-8",
+    )
+    mcp_server.build_tool_payload(state, "suggest", refresh=True)
+
+    assert len(seen_timeouts) == 2
+    for t_cfg in seen_timeouts:
+        assert t_cfg["force"] == 7.5
+        assert t_cfg["default"] == 7.5
+
+
+def test_available_applies_fresh_threshold_and_providers_without_burst(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fixed_now = utcnow()
+    stale_at = (fixed_now - timedelta(seconds=120)).isoformat()
+    reset = (fixed_now + timedelta(days=3)).isoformat()
+    row = {
+        "aiuse_version": "5.11.3",
+        "collected_at": stale_at,
+        "accounts": [
+            {
+                "source": "codexbar",
+                "provider": "codex",
+                "account": "alice@example.com",
+                "plan": "Pro",
+                "billing_kind": "subscription_window",
+                "collected_at": stale_at,
+                "windows": [
+                    {
+                        "label": "weekly",
+                        "used_percent": 20.0,
+                        "remaining_percent": 80.0,
+                        "resets_at": reset,
+                        "window_minutes": 10080,
+                    }
+                ],
+            },
+            {
+                "source": "codexbar",
+                "provider": "claude",
+                "account": "bob@example.com",
+                "plan": "Max",
+                "billing_kind": "subscription_window",
+                "collected_at": stale_at,
+                "windows": [
+                    {
+                        "label": "weekly",
+                        "used_percent": 10.0,
+                        "remaining_percent": 90.0,
+                        "resets_at": reset,
+                        "window_minutes": 10080,
+                    }
+                ],
+            },
+        ],
+        "alerts": [],
+        "disabled_services": {},
+        "hidden_pools": {},
+    }
+
+    monkeypatch.setattr("aiuse.models.utcnow", lambda: fixed_now)
+    monkeypatch.setattr("aiuse.serve.utcnow", lambda: fixed_now)
+    monkeypatch.setattr("aiuse.analysis.selfdescribe.utcnow", lambda: fixed_now)
+
+    env = _seed_home(tmp_path, row)
+    cfg_path = tmp_path / ".config" / "aiuse" / "config.toml"
+    cfg_path.write_text(
+        "[analysis]\nlearn_from_history = false\npersist_snapshots = false\nfresh_threshold_seconds = 60\n"
+        '[collectors.codexbar]\nproviders = "codex"\n',
+        encoding="utf-8",
+    )
+    from aiuse.config import collection_policy_fingerprint
+
+    cfg = cli_mod.load_config(str(cfg_path))
+    row["config_fingerprint"] = collection_policy_fingerprint(cfg)
+    (tmp_path / ".cache" / "aiuse" / "snapshots" / "latest.json").write_text(json.dumps(row), encoding="utf-8")
+
+    for k, v in env.items():
+        if k in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+            monkeypatch.setenv(k, v)
+    monkeypatch.setattr("aiuse.serve.load_recent_snapshots", lambda **_k: [row])
+    monkeypatch.setattr("aiuse.watch.overlay_burst_samples_dict", lambda _snap: [])
+    monkeypatch.setattr("aiuse.analysis.history.snapshot_dir", lambda: tmp_path / ".cache" / "aiuse" / "snapshots")
+
+    args = cli_mod.build_parser().parse_args(["--config", str(cfg_path), "--available", "--json"])
+    assert cli_mod._run_available(args) == 0
+    cli_body = json.loads(capsys.readouterr().out)
+
+    state = mcp_server._McpServeState(config=cfg, max_age_seconds=3600.0, config_path=str(cfg_path))
+    mcp_body = json.loads(json.dumps(mcp_server.build_tool_payload(state, "available"), default=str))
+
+    assert mcp_body["burst_overlay"] == []
+    assert [p["provider"] for p in mcp_body["available"]] == ["codex"]
+    assert mcp_body["fresh"] is False
+    assert mcp_body["fresh"] == cli_body["fresh"]
+    assert mcp_body["stale_pools"] == cli_body["stale_pools"]
+    assert len(mcp_body["stale_pools"]) == 1
+    assert mcp_body["available"][0]["fresh"] is False
+
+
+def test_run_mcp_stdio_isolates_fd0_and_survives_broken_pipe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    pytest.importorskip("anyio")
+    pytest.importorskip("mcp")
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[analysis]\nlearn_from_history = false\npersist_snapshots = false\n", encoding="utf-8")
+
+    saved_in = os.dup(0)
+    saved_out = os.dup(1)
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    try:
+        os.write(in_w, b'{"jsonrpc":"2.0"}\n')
+        os.close(in_w)
+        in_w = -1
+        # Close reader before server flushes/closes buffered stdout so flush & close hit EPIPE.
+        os.close(out_r)
+        out_r = -1
+
+        os.dup2(in_r, 0)
+        os.dup2(out_w, 1)
+        expected_in_stat = (os.fstat(0).st_dev, os.fstat(0).st_ino)
+        expected_out_stat = (os.fstat(1).st_dev, os.fstat(1).st_ino)
+
+        observed: dict[str, Any] = {}
+
+        async def _fake_serve(_server: Any, proto_in_text: Any = None, proto_text: Any = None) -> None:
+            # Inherited fd 0 must be /dev/null (EOF), not the live MCP input pipe.
+            observed["fd0_read"] = os.read(0, 64)
+            observed["proto_in_line"] = proto_in_text.readline()
+            # Buffer data into proto_raw without flushing to the closed pipe until finally: runs.
+            proto_text.buffer.write(b"buffered-jsonrpc-response\n")
+
+        monkeypatch.setattr(mcp_server, "_serve_async", _fake_serve)
+        rc = mcp_server.run_mcp_stdio(config_path=str(cfg_path), max_age_seconds=60.0, timeout_override=5.0)
+        assert rc == 0
+        assert observed["fd0_read"] == b""
+        assert observed["proto_in_line"] == '{"jsonrpc":"2.0"}\n'
+        assert (os.fstat(0).st_dev, os.fstat(0).st_ino) == expected_in_stat
+        assert (os.fstat(1).st_dev, os.fstat(1).st_ino) == expected_out_stat
+    finally:
+        os.dup2(saved_in, 0)
+        os.dup2(saved_out, 1)
+        os.close(saved_in)
+        os.close(saved_out)
+        for fd in (in_r, in_w, out_r, out_w):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass

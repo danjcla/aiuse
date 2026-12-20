@@ -606,11 +606,11 @@ def _main_inner(argv: list[str] | None = None) -> int:
         return _print_completion(args.print_completion)
     if args.doctor:
         return _run_doctor(config_path=args.config, timeout_override=args.timeout)
-    if (args.include or args.exclude) and (
+    if (args.include or args.exclude or args.providers) and (
         getattr(args, "serve", False) or getattr(args, "mcp", False) or getattr(args, "sample", False)
     ):
         print(
-            "error: --include/--exclude do not apply to serve, mcp, or sample (they would record partial data)",
+            "error: --include/--exclude/--providers do not apply to serve, mcp, or sample (they would record partial data)",
             file=sys.stderr,
         )
         return 2

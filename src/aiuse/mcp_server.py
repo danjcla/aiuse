@@ -18,13 +18,15 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass
 from typing import Any
 
-from aiuse.config import canonical_disabled_services, load_config, routing_policy_errors
+from aiuse.config import canonical_disabled_services, load_config, requested_providers, routing_policy_errors
 from aiuse.serve import (
+    _SKIP_CONFIG_RELOAD,
     DEFAULT_MAX_AGE_SECONDS,
     _alerts_from_payload,
     _ServeState,
@@ -134,6 +136,35 @@ TOOL_NAMES: tuple[str, ...] = tuple(spec.name for spec in TOOL_SPECS)
 _TOOL_BY_NAME: dict[str, _ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
 
 
+class _McpServeState(_ServeState):
+    """``_ServeState`` subclass that preserves CLI ``--timeout`` across ``_reload_config()``."""
+
+    def __init__(
+        self,
+        *,
+        config: dict[str, Any],
+        max_age_seconds: float,
+        config_path: Any = _SKIP_CONFIG_RELOAD,
+        timeout_override: float | None = None,
+    ) -> None:
+        super().__init__(config=config, max_age_seconds=max_age_seconds, config_path=config_path)
+        self._timeout_override = float(timeout_override) if timeout_override is not None else None
+        self._apply_timeout_override()
+
+    def _apply_timeout_override(self) -> None:
+        if self._timeout_override is None:
+            return
+        existing = self.config.get("timeouts")
+        timeouts = dict(existing) if isinstance(existing, dict) else {}
+        timeouts["force"] = self._timeout_override
+        timeouts["default"] = self._timeout_override
+        self.config["timeouts"] = timeouts
+
+    def _reload_config(self) -> None:
+        super()._reload_config()
+        self._apply_timeout_override()
+
+
 def _import_mcp() -> tuple[Any, Any, Any]:
     """Import the optional official ``mcp`` SDK lazily."""
     try:
@@ -151,6 +182,7 @@ def _build_available_body(payload: dict[str, Any], *, config: dict[str, Any]) ->
     Reuses ``selfdescribe``'s enrichment/filter helpers so no scoring or
     availability rule is duplicated.
     """
+    from aiuse.agent_notes import load_active_notes
     from aiuse.analysis.selfdescribe import (
         FRESH_THRESHOLD_SECONDS_DEFAULT,
         SCHEMA_VERSION,
@@ -163,7 +195,17 @@ def _build_available_body(payload: dict[str, Any], *, config: dict[str, Any]) ->
         filter_ceiling_pools,
         unavailable_pools,
     )
-    from aiuse.models import utcnow
+    from aiuse.client_limits import load_client_limits
+    from aiuse.credits_override import load_overrides
+    from aiuse.models import canonical_provider, utcnow
+    from aiuse.provider_select import blocked_reason, selection_active
+
+    requested = requested_providers(config)
+    filtered = requested is not None or selection_active(config)
+
+    def _wanted(provider: str) -> bool:
+        key = canonical_provider(provider)
+        return (requested is None or key in requested) and blocked_reason(config, key) is None
 
     analysis_value = config.get("analysis")
     analysis_cfg = analysis_value if isinstance(analysis_value, dict) else {}
@@ -175,7 +217,18 @@ def _build_available_body(payload: dict[str, Any], *, config: dict[str, Any]) ->
     raw_snap = payload["snapshot"]
     snap_dict: dict[str, Any] = {
         **raw_snap,
-        "accounts": [dict(row) for row in raw_snap.get("accounts") or [] if isinstance(row, dict)],
+        "accounts": [
+            {
+                **row,
+                **(
+                    {"windows": [dict(w) for w in row["windows"] if isinstance(w, dict)]}
+                    if isinstance(row.get("windows"), list)
+                    else {}
+                ),
+            }
+            for row in raw_snap.get("accounts") or []
+            if isinstance(row, dict)
+        ],
     }
     recorded_version = snap_dict.get("aiuse_version")
     collected_by = recorded_version if isinstance(recorded_version, str) and recorded_version else None
@@ -183,29 +236,37 @@ def _build_available_body(payload: dict[str, Any], *, config: dict[str, Any]) ->
 
     burst_overlay: list[str] = []
     if source == "cache":
-        from aiuse.agent_notes import load_active_notes
-        from aiuse.client_limits import load_client_limits
-        from aiuse.credits_override import load_overrides
         from aiuse.watch import overlay_burst_samples_dict
 
         burst_overlay = overlay_burst_samples_dict(snap_dict)
-        if burst_overlay:
-            apply_hidden_pools_dict(snap_dict, config)
-            enrich_snapshot(
-                snap_dict,
-                notes=load_active_notes(),
-                client_limits=load_client_limits(config),
-                threshold_seconds=threshold,
-                check_frozen=True,
-                credit_overrides=load_overrides(config),
-                config=config,
-            )
+
+    if filtered:
+        snap_dict["accounts"] = [
+            a for a in snap_dict.get("accounts", []) if isinstance(a, dict) and _wanted(str(a.get("provider") or ""))
+        ]
+    apply_hidden_pools_dict(snap_dict, config)
+    enrich_snapshot(
+        snap_dict,
+        notes=load_active_notes(),
+        client_limits=load_client_limits(config),
+        threshold_seconds=threshold,
+        check_frozen=True,
+        credit_overrides=load_overrides(config),
+        config=config,
+    )
 
     exclusions = {**canonical_disabled_services(config), **(analysis_cfg.get("excluded_pools") or {})}
     show_total = bool(analysis_cfg.get("show_total_rows", False))
     candidates = filter_ceiling_pools(available_pools(snap_dict), show_total_rows=show_total)
+    if filtered:
+        candidates = [p for p in candidates if _wanted(str(p.get("provider") or ""))]
     pools, excluded = apply_exclusions(candidates, exclusions)
-    unavailable = unavailable_pools(snap_dict, show_total_rows=show_total, exclusions=exclusions)
+    unavailable = unavailable_pools(
+        snap_dict,
+        show_total_rows=show_total,
+        exclusions=exclusions,
+        wanted=(lambda pool: _wanted(str(pool.get("provider") or ""))) if filtered else None,
+    )
     fresh = envelope_freshness(snap_dict.get("collected_at"), pools, threshold_seconds=threshold)
 
     return {
@@ -344,12 +405,17 @@ def create_server(state: _ServeState) -> Any:
     return server
 
 
-async def _serve_async(server: Any, proto_text: io.TextIOWrapper | None = None) -> None:
+async def _serve_async(
+    server: Any,
+    proto_in_text: io.TextIOWrapper | None = None,
+    proto_text: io.TextIOWrapper | None = None,
+) -> None:
     import anyio
 
     _Server, stdio_server, _types = _import_mcp()
+    stdin_stream = anyio.wrap_file(proto_in_text) if proto_in_text is not None else None
     stdout_stream = anyio.wrap_file(proto_text) if proto_text is not None else None
-    async with stdio_server(stdout=stdout_stream) as (read_stream, write_stream):
+    async with stdio_server(stdin=stdin_stream, stdout=stdout_stream) as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
@@ -360,6 +426,13 @@ def run_mcp_stdio(
     timeout_override: float | None = None,
 ) -> int:
     """Serve MCP over stdio until EOF or KeyboardInterrupt. Returns exit code."""
+    if not (math.isfinite(max_age_seconds) and max_age_seconds >= 0):
+        print("error: --max-age must be a finite non-negative number of seconds", file=sys.stderr, flush=True)
+        return 2
+    if timeout_override is not None and (not math.isfinite(timeout_override) or timeout_override <= 0):
+        print("error: --timeout / -t must be a positive number of seconds", file=sys.stderr, flush=True)
+        return 2
+
     try:
         _import_mcp()
     except RuntimeError as exc:
@@ -370,9 +443,6 @@ def run_mcp_stdio(
 
     config = load_config(config_path)
     if timeout_override is not None:
-        if timeout_override <= 0:
-            print("error: --timeout / -t must be a positive number of seconds", file=sys.stderr, flush=True)
-            return 2
         timeouts = config.setdefault("timeouts", {})
         timeouts["force"] = float(timeout_override)
         timeouts["default"] = float(timeout_override)
@@ -382,31 +452,81 @@ def run_mcp_stdio(
         print("\n".join(errors), file=sys.stderr, flush=True)
         return 1
 
-    state = _ServeState(config=config, max_age_seconds=max_age_seconds, config_path=config_path)
+    state = _McpServeState(
+        config=config,
+        max_age_seconds=max_age_seconds,
+        config_path=config_path,
+        timeout_override=timeout_override,
+    )
     server = create_server(state)
 
-    # Point fd 1 at stderr while serving so stray prints or collector subprocess
-    # stdout cannot corrupt the MCP JSON-RPC stream on the original stdout fd.
-    sys.stdout.flush()
-    proto_fd = os.dup(1)
-    proto_raw = os.fdopen(proto_fd, "wb", closefd=False)
-    proto_text = io.TextIOWrapper(proto_raw, encoding="utf-8")
+    # Isolate both fd 0 (stdin -> /dev/null) and fd 1 (stdout -> stderr) while
+    # serving so collector subprocesses cannot read from or corrupt the live
+    # MCP JSON-RPC stdio pipes.
     try:
-        os.dup2(2, 1)
-        anyio.run(_serve_async, server, proto_text)
-    except KeyboardInterrupt:
-        return 0
-    finally:
         sys.stdout.flush()
+    except OSError:
+        pass
+    proto_in_fd = os.dup(0)
+    try:
+        proto_fd = os.dup(1)
         try:
-            proto_text.flush()
+            devnull_fd = os.open(os.devnull, os.O_RDONLY)
+            try:
+                os.dup2(devnull_fd, 0)
+            finally:
+                os.close(devnull_fd)
+            os.dup2(2, 1)
+
+            proto_in_raw = os.fdopen(proto_in_fd, "rb", closefd=False)
+            proto_in_text = io.TextIOWrapper(proto_in_raw, encoding="utf-8")
+            proto_raw = os.fdopen(proto_fd, "wb", closefd=False)
+            proto_text = io.TextIOWrapper(proto_raw, encoding="utf-8")
+            try:
+                anyio.run(_serve_async, server, proto_in_text, proto_text)
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                try:
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+                try:
+                    proto_text.flush()
+                except OSError:
+                    pass
+                try:
+                    proto_text.detach()
+                except (OSError, ValueError):
+                    pass
+                try:
+                    proto_raw.close()
+                except OSError:
+                    pass
+                try:
+                    proto_in_text.detach()
+                except (OSError, ValueError):
+                    pass
+                try:
+                    proto_in_raw.close()
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.dup2(proto_fd, 1)
+            except OSError:
+                pass
+            try:
+                os.close(proto_fd)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.dup2(proto_in_fd, 0)
         except OSError:
             pass
         try:
-            proto_text.detach()
-        except ValueError:
+            os.close(proto_in_fd)
+        except OSError:
             pass
-        proto_raw.close()
-        os.dup2(proto_fd, 1)
-        os.close(proto_fd)
     return 0
