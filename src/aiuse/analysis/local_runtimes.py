@@ -27,6 +27,10 @@ def _clean_text(value: object, default: str) -> str:
     return cleaned or default
 
 
+# Cap probe timeouts so loopback probes cannot hang indefinitely or overflow C time_t.
+_MAX_TIMEOUT_SECONDS = 60.0
+
+
 def _valid_timeout(value: object, default: float = 0.35) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return default
@@ -34,7 +38,7 @@ def _valid_timeout(value: object, default: float = 0.35) -> float:
         val = float(value)
     except (TypeError, ValueError, OverflowError):
         return default
-    if not (math.isfinite(val) and val > 0):
+    if not (math.isfinite(val) and 0 < val <= _MAX_TIMEOUT_SECONDS):
         return default
     return val
 

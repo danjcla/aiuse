@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import socket
 from types import MappingProxyType
 from typing import Any
 
@@ -242,7 +243,7 @@ def test_invalid_endpoints_fall_back_to_defaults(monkeypatch, bad_endpoints: Any
 
 @pytest.mark.parametrize(
     "bad_timeout",
-    ["bad", 10**400, True, False, -1, 0, float("nan"), float("inf"), float("-inf"), [], "", None],
+    ["bad", 10**400, 60.1, 1e308, True, False, -1, 0, float("nan"), float("inf"), float("-inf"), [], "", None],
 )
 def test_invalid_probe_timeout_falls_back(monkeypatch, bad_timeout: Any):
     seen_timeouts: list[float] = []
@@ -265,7 +266,7 @@ def test_invalid_probe_timeout_falls_back(monkeypatch, bad_timeout: Any):
     assert seen_timeouts == [0.35]
 
 
-@pytest.mark.parametrize(("raw_timeout", "expected"), [("0.75", 0.75), (2, 2.0), (0.5, 0.5)])
+@pytest.mark.parametrize(("raw_timeout", "expected"), [("0.75", 0.75), (2, 2.0), (0.5, 0.5), (60.0, 60.0)])
 def test_valid_probe_timeout_accepted(monkeypatch, raw_timeout: Any, expected: float):
     seen_timeouts: list[float] = []
 
@@ -492,7 +493,7 @@ def test_tcp_open_guards_and_error_handling(monkeypatch):
     assert _tcp_open("127.0.0.1", bad_port_float, timeout=0.35) is False
     assert calls == []
 
-    for bad_timeout in (float("nan"), float("inf"), -1.0, True, "bad", 10**400):
+    for bad_timeout in (float("nan"), float("inf"), -1.0, 60.1, 1e308, True, "bad", 10**400):
         timeout_arg: Any = bad_timeout
         assert _tcp_open("127.0.0.1", 11434, timeout=timeout_arg) is True
         assert calls[-1] == (("127.0.0.1", 11434), 0.35)
@@ -505,3 +506,11 @@ def test_tcp_open_guards_and_error_handling(monkeypatch):
 
         monkeypatch.setattr("aiuse.analysis.local_runtimes.socket.create_connection", raise_exc)
         assert _tcp_open("127.0.0.1", 11434, timeout=0.35) is False
+
+
+def test_tcp_open_large_timeout_connects_to_real_loopback_socket():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        assert _tcp_open("127.0.0.1", port, timeout=1e308) is True
