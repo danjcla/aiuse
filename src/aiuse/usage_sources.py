@@ -95,7 +95,7 @@ def _as_mapping(value: object) -> Mapping[str, Any] | None:
 
 
 def _as_sequence(value: object) -> Sequence[Any]:
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, memoryview)):
         return value
     return ()
 

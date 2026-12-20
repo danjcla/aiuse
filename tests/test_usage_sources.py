@@ -14,6 +14,7 @@ from aiuse.collectors.acp_usage import AcpReading, AcpScan
 from aiuse.usage_sources import (
     _acp_by_provider,
     _acp_detail,
+    _as_sequence,
     pinned_usage_source,
     render_usage_sources,
     usage_source_report,
@@ -291,3 +292,11 @@ def test_acp_by_provider_mixed_naive_and_aware_datetimes():
 def test_acp_detail_guards_bool_and_non_positive_size(used, size, expected):
     reading = _reading(measured_at=datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc), used=used, size=size)
     assert expected in _acp_detail(reading)
+
+
+def test_as_sequence_and_render_ignore_memoryview():
+    assert _as_sequence(memoryview(b"ab")) == ()
+    rendered = render_usage_sources(
+        {"acp_agents_without_usage": memoryview(b"ab"), "providers": memoryview(b"ab"), "acp_log_dir_present": True}
+    )
+    assert rendered == "usage sources (aiuse ?)\n"
