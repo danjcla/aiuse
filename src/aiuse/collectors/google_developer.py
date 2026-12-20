@@ -762,8 +762,11 @@ def _opener(session: Any) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(session))
 
 
+_MAX_TIMEOUT = 3600.0
+
+
 def _safe_timeout(timeout: Any, default: float = 30.0) -> float:
-    """Return a positive finite timeout in seconds, or ``default`` when invalid."""
+    """Return a positive finite timeout in seconds capped at ``_MAX_TIMEOUT``."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         return default
     try:
@@ -772,7 +775,7 @@ def _safe_timeout(timeout: Any, default: float = 30.0) -> float:
         return default
     if not math.isfinite(value) or value <= 0.0:
         return default
-    return value
+    return min(value, _MAX_TIMEOUT)
 
 
 def _get(url: str, session: Any, *, timeout: float) -> str | None:
@@ -785,7 +788,7 @@ def _get(url: str, session: Any, *, timeout: float) -> str | None:
             return response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError:
         return None
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.URLError, TimeoutError, OSError, OverflowError):
         return None
 
 
@@ -810,7 +813,7 @@ def _post_benefits(index: int, token: str, session: Any, *, timeout: float) -> s
             if response.status != 200:
                 return None
             return response.read().decode("utf-8", "replace")
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, OverflowError):
         return None
 
 

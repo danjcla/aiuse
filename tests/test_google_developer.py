@@ -1029,6 +1029,59 @@ def test_get_and_post_benefits_sanitize_invalid_timeouts(monkeypatch):
     assert seen == [12.5, 12.5]
 
 
+def test_get_and_post_benefits_cap_excessive_and_preserve_valid_timeouts(monkeypatch):
+    import aiuse.collectors.google_developer as collector
+
+    seen: list[float] = []
+
+    class _FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return b"ok"
+
+    class _FakeOpener:
+        def open(self, request, timeout):
+            seen.append(timeout)
+            return _FakeResponse()
+
+    monkeypatch.setattr(collector, "_opener", lambda session: _FakeOpener())
+
+    for huge in (3600.1, 9_300_000_000.0, 1e308):
+        assert collector._safe_timeout(huge) == 3600.0
+        seen.clear()
+        assert collector._get("https://me.developers.google.com/benefits", object(), timeout=huge) == "ok"
+        assert collector._post_benefits(0, "tok", object(), timeout=huge) == "ok"
+        assert seen == [3600.0, 3600.0]
+
+    for valid in (3600.0, 45):
+        expected = float(valid)
+        assert collector._safe_timeout(valid) == expected
+        seen.clear()
+        assert collector._get("https://me.developers.google.com/benefits", object(), timeout=valid) == "ok"
+        assert collector._post_benefits(0, "tok", object(), timeout=valid) == "ok"
+        assert seen == [expected, expected]
+
+
+def test_get_and_post_benefits_handle_overflow_error(monkeypatch):
+    import aiuse.collectors.google_developer as collector
+
+    class _OverflowOpener:
+        def open(self, request, timeout):
+            raise OverflowError("timestamp out of range for platform time_t")
+
+    monkeypatch.setattr(collector, "_opener", lambda session: _OverflowOpener())
+
+    assert collector._get("https://me.developers.google.com/benefits", object(), timeout=30.0) is None
+    assert collector._post_benefits(0, "tok", object(), timeout=30.0) is None
+
+
 def test_cached_accounts_sanitizes_max_age_and_catches_recursion_and_overflow(monkeypatch):
     import aiuse.collectors.google_developer as collector
 
