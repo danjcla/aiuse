@@ -368,7 +368,7 @@ def test_invalid_timeout_uses_finite_bounded_wait_for_vault_follower(monkeypatch
     class _RecordingFlight(opencode_keys._VaultFlight):
         def __init__(self) -> None:
             super().__init__()
-            self.done = _RecordingEvent()  # type: ignore[assignment]
+            self.done = _RecordingEvent()
 
     def fake_run(command, **kwargs):
         run_timeouts.append(kwargs["timeout"])
