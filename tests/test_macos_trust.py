@@ -7,6 +7,7 @@ import plistlib
 import subprocess
 import xml.parsers.expat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,7 @@ from aiuse.macos_trust import (
     DEFAULT_CODESIGN_IDENTITY,
     CodesignInfo,
     _run_cmd,
+    _safe_home,
     codexbar_keychain_prefs,
     collect_status,
     configured_identity,
@@ -782,3 +784,119 @@ def test_run_trust_command_probe_sanitizes_output(monkeypatch, tmp_path):
     assert "\x07" not in combined
     assert "hello" in combined
     assert "world" in combined
+
+
+def test_safe_home_rejects_unset_home_without_pwd_fallback(monkeypatch):
+    monkeypatch.delenv("HOME", raising=False)
+
+    def fail_if_called():
+        raise AssertionError("Path.home() must not be called when HOME is unset")
+
+    monkeypatch.setattr(Path, "home", staticmethod(fail_if_called))
+    assert _safe_home() is None
+    assert login_keychain_path() is None
+
+
+@pytest.mark.parametrize("bad_home", ["", "   ", "/bad\x1bdir", "/bad\ndir", "/bad\x07dir"])
+def test_safe_home_rejects_blank_and_control_chars(monkeypatch, bad_home):
+    monkeypatch.setenv("HOME", bad_home)
+    assert _safe_home() is None
+    assert login_keychain_path() is None
+
+
+def test_safe_home_rejects_control_chars_from_path_home(monkeypatch):
+    monkeypatch.setenv("HOME", "/valid/home")
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: Path("/bad\x1bdir")))
+    assert _safe_home() is None
+    assert login_keychain_path() is None
+
+
+@pytest.mark.parametrize(
+    "bad_team_id",
+    ["", "   ", "-bad", ".bad", "bad\n-x", "bad,x", "bad x", "bad\x00x", "Y5PE65HELJ\n", 7],
+)
+def test_fix_codexbar_cache_account_rejects_invalid_team_id(monkeypatch, tmp_path, bad_team_id):
+    monkeypatch.setattr("aiuse.macos_trust.is_darwin", lambda: True)
+    app, cli_bin, kc = _make_codexbar_fixture(tmp_path)
+    calls: list[list[str]] = []
+
+    def run(argv, **_k):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    ok, msg = fix_codexbar_cache_account(
+        "cookie.codex",
+        keychain_password="pw",
+        app_path=app,
+        cli_path=cli_bin,
+        team_id=bad_team_id,
+        keychain=kc,
+        run_fn=run,
+    )
+    assert ok is False
+    assert msg == "invalid team id"
+    assert calls == []
+
+
+def test_fix_codexbar_cache_account_rejects_invalid_resolved_team_id(monkeypatch, tmp_path):
+    monkeypatch.setattr("aiuse.macos_trust.is_darwin", lambda: True)
+    monkeypatch.setattr("aiuse.macos_trust.codexbar_team_id", lambda **_k: "bad,x")
+    app, cli_bin, kc = _make_codexbar_fixture(tmp_path)
+    calls: list[list[str]] = []
+
+    def run(argv, **_k):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    ok, msg = fix_codexbar_cache_account(
+        "cookie.codex",
+        keychain_password="pw",
+        app_path=app,
+        cli_path=cli_bin,
+        keychain=kc,
+        run_fn=run,
+    )
+    assert ok is False
+    assert msg == "invalid team id"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "fail_step",
+    [
+        "find-generic-password",
+        "delete-generic-password",
+        "add-generic-password",
+        "set-generic-password-partition-list",
+    ],
+)
+@pytest.mark.parametrize("bad_rc", [False, None])
+def test_fix_codexbar_cache_account_rejects_non_int_zero_returncode(monkeypatch, tmp_path, fail_step, bad_rc):
+    monkeypatch.setattr("aiuse.macos_trust.is_darwin", lambda: True)
+    app, cli_bin, kc = _make_codexbar_fixture(tmp_path)
+
+    def run(argv, **_k):
+        if argv[1] == fail_step:
+            return SimpleNamespace(returncode=bad_rc, stdout="", stderr="")
+        if argv[1] == "find-generic-password":
+            return subprocess.CompletedProcess(argv, 0, stdout="secret-val\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    ok, msg = fix_codexbar_cache_account(
+        "cookie.codex",
+        keychain_password="pw",
+        app_path=app,
+        cli_path=cli_bin,
+        team_id="Y5PE65HELJ",
+        keychain=kc,
+        run_fn=run,
+    )
+    if fail_step == "set-generic-password-partition-list":
+        assert ok is True
+        assert "partition-list failed" in msg
+        assert f"exit {bad_rc}" in msg
+        assert "rewrote ACL + partition list" not in msg
+    else:
+        assert ok is False
+        assert "failed" in msg
+        assert f"exit {bad_rc}" in msg

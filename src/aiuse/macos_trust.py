@@ -61,6 +61,7 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_TEAM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
 def _has_control_chars(text: str) -> bool:
@@ -81,16 +82,30 @@ def _sanitize_line(text: object, max_len: int = 240) -> str:
 
 
 def _safe_home() -> Path | None:
-    """Return the user's home directory, or None when unset, blank, or unresolvable."""
-    if "HOME" in os.environ and not os.environ["HOME"].strip():
+    """Return the user's home directory, or None when unset, blank, containing control chars, or unresolvable."""
+    raw_home = os.environ.get("HOME", "")
+    if not raw_home.strip() or _has_control_chars(raw_home):
         return None
     try:
         home = Path.home()
     except (RuntimeError, OSError, ValueError):
         return None
-    if not str(home).strip():
+    home_str = str(home)
+    if not home_str.strip() or _has_control_chars(home_str):
         return None
     return home
+
+
+def _validate_team_id(value: object) -> str | None:
+    """Return value when it is a safe Team ID token, else None."""
+    if not isinstance(value, str) or not _TEAM_ID_RE.fullmatch(value):
+        return None
+    return value
+
+
+def _proc_ok(proc: subprocess.CompletedProcess[str]) -> bool:
+    """Return True only when proc.returncode is strictly integer 0 (not bool/None)."""
+    return type(proc.returncode) is int and proc.returncode == 0
 
 
 def _validate_arg_token(value: object, *, reject_leading_dash: bool = True) -> str | None:
@@ -386,7 +401,7 @@ def fix_codexbar_cache_account(
     keychain_password: str | None = None,
     app_path: Path | None = None,
     cli_path: Path | None = None,
-    team_id: str | None = None,
+    team_id: object = None,
     keychain: Path | None = None,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[bool, str]:
@@ -399,13 +414,22 @@ def fix_codexbar_cache_account(
     clean_account = _validate_arg_token(account, reject_leading_dash=True)
     if clean_account is None:
         return False, "invalid keychain account name"
+    if team_id is not None:
+        tid = _validate_team_id(team_id)
+        if tid is None:
+            return False, "invalid team id"
+    else:
+        tid = None
     app = app_path or resolve_codexbar_app()
     cli = cli_path or resolve_codexbar_cli()
     if app is None:
         return False, "CodexBar.app not found under /Applications"
     if cli is None:
         return False, "CodexBarCLI helper not found"
-    tid = team_id or codexbar_team_id(run_fn=run_fn)
+    if tid is None:
+        tid = _validate_team_id(codexbar_team_id(run_fn=run_fn))
+        if tid is None:
+            return False, "invalid team id"
 
     if dry_run:
         return True, (
@@ -445,7 +469,7 @@ def fix_codexbar_cache_account(
             return False, f"read timed out for acct={clean_account!r}"
         except (OSError, ValueError) as exc:
             return False, f"read failed for acct={clean_account!r}: {_sanitize_line(exc)[:200]}"
-        if read.returncode != 0:
+        if not _proc_ok(read):
             err = str(read.stderr or read.stdout or "").strip() or f"exit {read.returncode}"
             return False, f"read failed for acct={clean_account!r}: {_sanitize_line(err)[:200]}"
         secret = str(read.stdout or "").rstrip("\n")
@@ -470,7 +494,7 @@ def fix_codexbar_cache_account(
             return False, f"delete timed out for acct={clean_account!r}"
         except (OSError, ValueError) as exc:
             return False, f"delete failed for acct={clean_account!r}: {_scrub_secret(str(exc), secret)[:200]}"
-        if delete.returncode != 0:
+        if not _proc_ok(delete):
             err = str(delete.stderr or delete.stdout or "").strip() or f"exit {delete.returncode}"
             return False, f"delete failed for acct={clean_account!r}: {_scrub_secret(err, secret)[:200]}"
 
@@ -502,7 +526,7 @@ def fix_codexbar_cache_account(
             return False, f"add timed out for acct={clean_account!r}"
         except (OSError, ValueError) as exc:
             return False, f"add failed for acct={clean_account!r}: {_scrub_secret(str(exc), secret)[:200]}"
-        if add.returncode != 0:
+        if not _proc_ok(add):
             err = str(add.stderr or add.stdout or "").strip() or f"exit {add.returncode}"
             return False, f"add failed for acct={clean_account!r}: {_scrub_secret(err, secret)[:200]}"
 
@@ -536,7 +560,7 @@ def fix_codexbar_cache_account(
                     f"rewrote ACL for acct={clean_account!r} (app+CLI trusted); "
                     f"partition-list failed: {safe_exc} — may still work; re-run with password"
                 )
-            if part.returncode != 0:
+            if not _proc_ok(part):
                 err = str(part.stderr or part.stdout or "").strip() or f"exit {part.returncode}"
                 safe_err = _scrub_secret_and_password(err, secret, keychain_password)[:160]
                 return True, (
