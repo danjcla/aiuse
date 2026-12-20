@@ -382,7 +382,7 @@ def test_r2_available_cli_excludes_lagged_cash(setup_auto, monkeypatch, capsys):
     monkeypatch.setattr(cli, "check_dependencies", lambda *args: [])
     monkeypatch.setattr(cli, "should_persist_snapshots", lambda *args: False)
     monkeypatch.setattr(cli, "run_collectors", runner._run_collectors)
-    monkeypatch.setattr(agent_notes, "load_active_notes", lambda: [])
+    monkeypatch.setattr(agent_notes, "load_active_notes", lambda *args, **kwargs: [])
     result = cli.main(["--available", "--live", "--json"])
     assert result == 3
     data = json.loads(capsys.readouterr().out)
