@@ -44,6 +44,16 @@ def _finite_float(value: Any) -> float | None:
     return 0.0 if val == 0.0 else val
 
 
+def _finite_arg(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) else None
+
+
 def _safe_parse_dt(value: Any) -> datetime | None:
     try:
         return parse_dt(value)
@@ -55,7 +65,8 @@ def _read_tokscale_cache(
     cache_path: Path | str | None,
     max_age: float,
 ) -> tuple[Any, datetime] | None:
-    if not isinstance(max_age, (int, float)) or isinstance(max_age, bool) or not math.isfinite(max_age) or max_age <= 0:
+    max_age_val = _finite_arg(max_age)
+    if max_age_val is None or max_age_val <= 0:
         return None
     path = Path(cache_path).expanduser() if cache_path else default_tokscale_cache_path()
     if not path.is_file():
@@ -70,7 +81,7 @@ def _read_tokscale_cache(
     if not fetched_at:
         return None
     age = (utcnow() - fetched_at).total_seconds()
-    if age < 0 or age > max_age:
+    if age < 0 or age > max_age_val:
         return None
     payload = data.get("payload")
     if payload is None:
@@ -136,31 +147,17 @@ def collect_tokscale(
         raise CollectorNotInstalled("tokscale not found on PATH")
 
     now = utcnow()
-    cache_age_valid = (
-        isinstance(max_cache_age, (int, float))
-        and not isinstance(max_cache_age, bool)
-        and math.isfinite(max_cache_age)
-        and max_cache_age > 0
-    )
-    if use_cache and cache_age_valid:
-        cached = _read_tokscale_cache(cache_path, max_cache_age)
+    cache_age = _finite_arg(max_cache_age)
+    if use_cache and cache_age is not None and cache_age > 0:
+        cached = _read_tokscale_cache(cache_path, cache_age)
         if cached is not None:
             payload, fetched_at = cached
             return _parse_payload(payload, cached_at=fetched_at)
 
-    gate_interval = (
-        max(0.0, min_interval)
-        if isinstance(min_interval, (int, float)) and not isinstance(min_interval, bool) and math.isfinite(min_interval)
-        else 0.0
-    )
-    wait = (
-        min(timeout, 15.0)
-        if isinstance(timeout, (int, float))
-        and not isinstance(timeout, bool)
-        and math.isfinite(timeout)
-        and timeout > 0
-        else 15.0
-    )
+    interval_val = _finite_arg(min_interval)
+    gate_interval = max(0.0, interval_val) if interval_val is not None else 0.0
+    timeout_val = _finite_arg(timeout)
+    wait = min(timeout_val, 15.0) if timeout_val is not None and timeout_val > 0 else 15.0
     with QueryGate("tokscale", min_interval=gate_interval, wait=wait) as gate:
         if gate.allowed:
             payload = run(["tokscale", "usage", "--json"], timeout=timeout)

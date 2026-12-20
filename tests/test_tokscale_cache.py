@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -170,7 +171,10 @@ def test_read_tokscale_cache_rejects_year_1_offset_fetched_at(tmp_path):
     assert tokscale._read_tokscale_cache(cache_file, 600.0) is None
 
 
-@pytest.mark.parametrize("max_age", [float("nan"), float("inf"), float("-inf"), -1, 0, True])
+@pytest.mark.parametrize(
+    "max_age",
+    [float("nan"), float("inf"), float("-inf"), -1, 0, -0.0, True, 10**400, -(10**400), 10**309],
+)
 def test_read_tokscale_cache_rejects_invalid_max_age(tmp_path, max_age):
     cache_file = tmp_path / "tokscale-cache.json"
     now = datetime.now(timezone.utc)
@@ -197,7 +201,10 @@ def test_write_tokscale_cache_cleans_up_tmp_on_replace_failure(tmp_path, monkeyp
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("bad_age", [float("nan"), float("inf"), -1, True])
+@pytest.mark.parametrize(
+    "bad_age",
+    [float("nan"), float("inf"), float("-inf"), -1, 0, -0.0, True, 10**400, -(10**400), 10**309],
+)
 def test_collect_tokscale_bypasses_cache_on_invalid_max_cache_age(tmp_path, monkeypatch, bad_age):
     monkeypatch.setattr(tokscale, "which", lambda _cmd: "/usr/local/bin/tokscale")
     cache_file = tmp_path / "tokscale-cache.json"
@@ -220,6 +227,7 @@ def test_collect_tokscale_bypasses_cache_on_invalid_max_cache_age(tmp_path, monk
 def test_collect_tokscale_guards_min_interval_and_wait_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(tokscale, "which", lambda _cmd: "/usr/local/bin/tokscale")
     seen: list[tuple[float, float]] = []
+    seen_timeouts: list[object] = []
 
     class FakeGate:
         allowed = True
@@ -239,18 +247,30 @@ def test_collect_tokscale_guards_min_interval_and_wait_timeout(tmp_path, monkeyp
     monkeypatch.setattr(tokscale, "QueryGate", FakeGate)
     cache_file = tmp_path / "tokscale-cache.json"
 
-    for min_interval, timeout in [
+    def fake_run(_cmd, timeout=45.0):
+        seen_timeouts.append(timeout)
+        return _SAMPLE_PAYLOAD
+
+    cases = [
         (float("nan"), float("nan")),
         (float("inf"), float("inf")),
+        (float("-inf"), float("-inf")),
         (-5.0, -1.0),
+        (-0.0, -0.0),
         (True, True),
-    ]:
+        (10**400, 10**400),
+        (-(10**400), -(10**400)),
+        (10**309, 10**309),
+    ]
+    for min_interval, timeout in cases:
         tokscale.collect_tokscale(
             cache_path=cache_file,
             use_cache=False,
             min_interval=min_interval,
             timeout=timeout,
-            run=lambda _cmd, timeout=45.0: _SAMPLE_PAYLOAD,
+            run=fake_run,
         )
 
-    assert seen == [(0.0, 15.0), (0.0, 15.0), (0.0, 15.0), (0.0, 15.0)]
+    assert seen == [(0.0, 15.0)] * len(cases)
+    assert all(math.copysign(1.0, interval) == 1.0 for interval, _ in seen)
+    assert all(got is expected for got, (_, expected) in zip(seen_timeouts, cases, strict=True))
