@@ -245,8 +245,70 @@ def test_safe_timeout_clamps_positive_finite_values() -> None:
     assert clinepass._safe_timeout(0.01) == 0.1
     assert clinepass._safe_timeout(3.5) == 3.5
     assert clinepass._safe_timeout(45.0) == clinepass._TIMEOUT
+    assert clinepass._safe_timeout(45.0, default=clinepass._HTTP_TIMEOUT, max_timeout=clinepass._MAX_TIMEOUT) == 45.0
+    assert (
+        clinepass._safe_timeout(1e308, default=clinepass._HTTP_TIMEOUT, max_timeout=clinepass._MAX_TIMEOUT)
+        == clinepass._MAX_TIMEOUT
+    )
     assert clinepass._safe_timeout("not-a-number") == clinepass._TIMEOUT
     assert clinepass._safe_timeout(None) == clinepass._TIMEOUT
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [float("nan"), float("inf"), float("-inf"), 0, -5, 10**400, -(10**400), True, False],
+)
+def test_fetch_windows_sanitizes_invalid_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_timeout: Any,
+) -> None:
+    seen: list[dict[str, Any]] = []
+    payload = {"success": True, "data": {"limits": [{"type": "weekly", "percentUsed": 10.0}]}}
+
+    def _fake_get(*_args: Any, **kwargs: Any) -> _PayloadResponse:
+        seen.append(dict(kwargs))
+        return _PayloadResponse(payload=payload)
+
+    monkeypatch.setattr(clinepass.requests, "get", _fake_get)
+
+    windows = clinepass._fetch_windows("test-key", bad_timeout)
+    assert len(windows) == 1
+    assert len(seen) == 1
+    assert seen[0]["timeout"] == clinepass._HTTP_TIMEOUT
+    assert type(seen[0]["timeout"]) is float
+
+
+@pytest.mark.parametrize(
+    ("raw_timeout", "expected"),
+    [
+        (0.01, 0.1),
+        (10.0, 10.0),
+        (45.0, 45.0),
+        (120.0, 120.0),
+        (3600.0, 3600.0),
+        (3600.1, 3600.0),
+        (1e308, 3600.0),
+    ],
+)
+def test_fetch_windows_preserves_valid_and_caps_oversized_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_timeout: float,
+    expected: float,
+) -> None:
+    seen: list[dict[str, Any]] = []
+    payload = {"success": True, "data": {"limits": [{"type": "weekly", "percentUsed": 10.0}]}}
+
+    def _fake_get(*_args: Any, **kwargs: Any) -> _PayloadResponse:
+        seen.append(dict(kwargs))
+        return _PayloadResponse(payload=payload)
+
+    monkeypatch.setattr(clinepass.requests, "get", _fake_get)
+
+    windows = clinepass._fetch_windows("test-key", raw_timeout)
+    assert len(windows) == 1
+    assert len(seen) == 1
+    assert seen[0]["timeout"] == expected
+    assert type(seen[0]["timeout"]) is float
 
 
 def test_subprocess_helpers_replace_non_utf8_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:

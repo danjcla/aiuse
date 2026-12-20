@@ -29,6 +29,8 @@ _API_URL = "https://api.cline.bot/api/v1/users/me/plan/usage-limits"
 _ENV_VAR = "AIUSE_CLINE_API_KEY"
 _SECRET_NAME = "CLINE_API_KEY"
 _TIMEOUT = 10.0
+_HTTP_TIMEOUT = 45.0
+_MAX_TIMEOUT = 3600.0
 _REASON = "aiuse live quota collection"
 
 
@@ -45,8 +47,17 @@ def _finite_float(value: Any) -> float | None:
     return 0.0 if num == 0.0 else num
 
 
-def _safe_timeout(timeout: object, default: float = _TIMEOUT) -> float:
-    """Return a positive finite timeout clamped to ``[0.1, default]``."""
+def _safe_timeout(
+    timeout: object,
+    default: float = _TIMEOUT,
+    *,
+    max_timeout: float | None = None,
+) -> float:
+    """Return a positive finite timeout clamped to ``[0.1, limit]``.
+
+    ``limit`` defaults to ``default`` when ``max_timeout`` is omitted.
+    """
+    limit = default if max_timeout is None else max_timeout
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         return default
     try:
@@ -55,7 +66,7 @@ def _safe_timeout(timeout: object, default: float = _TIMEOUT) -> float:
         return default
     if not math.isfinite(val) or val <= 0:
         return default
-    return min(max(val, 0.1), default)
+    return min(max(val, 0.1), limit)
 
 
 def _safe_parse_dt(value: Any) -> datetime | None:
@@ -187,7 +198,7 @@ def _fetch_windows(api_key: str, timeout: float) -> list[QuotaWindow]:
     try:
         response = requests.get(
             _API_URL,
-            timeout=timeout,
+            timeout=_safe_timeout(timeout, default=_HTTP_TIMEOUT, max_timeout=_MAX_TIMEOUT),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Accept": "application/json",
