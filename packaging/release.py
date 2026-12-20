@@ -223,10 +223,10 @@ def _version_files() -> list[str]:
     return files
 
 
-def _cleanup_interrupted_bump() -> None:
+def _cleanup_interrupted_bump(reason: str = "interrupted during version bump") -> None:
     """Discard this run's uncommitted version bump, without touching other paths."""
     files = _version_files()
-    _log(f"interrupted during version bump; restoring only: {', '.join(files)}")
+    _log(f"{reason}; restoring only: {', '.join(files)}")
     _run(["git", "restore", "--staged", "--worktree", "--", *files])
 
 
@@ -238,6 +238,7 @@ def _cleanup_bump_on_interrupt() -> Iterator[dict[str, bool]]:
 
     def handle_interrupt(signum: int, _frame: object) -> None:
         if state["active"]:
+            state["active"] = False
             _cleanup_interrupted_bump()
         raise ReleaseError(f"interrupted by {signal.Signals(signum).name}")
 
@@ -245,6 +246,11 @@ def _cleanup_bump_on_interrupt() -> Iterator[dict[str, bool]]:
         signal.signal(signum, handle_interrupt)
     try:
         yield state
+    except BaseException:
+        if state["active"]:
+            state["active"] = False
+            _cleanup_interrupted_bump("failed before version commit")
+        raise
     finally:
         for signum, previous in previous_handlers.items():
             signal.signal(signum, previous)
@@ -254,11 +260,9 @@ def _run_tests(*, skip_tests: bool, dry_run: bool) -> None:
     if skip_tests:
         _log("skipping tests (--skip-tests)")
         return
-    pytest = REPO_ROOT / ".venv" / "bin" / "python"
-    if pytest.is_file():
-        _run([str(pytest), "-m", "pytest", "-q"], dry_run=dry_run)
-    else:
-        _run(["uv", "run", "--extra", "dev", "pytest", "-q"], dry_run=dry_run)
+    # Always go through uv with the dev extra so a runtime-only .venv created
+    # before release tests (e.g. in a clean worktree) still gets pytest and dev deps.
+    _run(["uv", "run", "--extra", "dev", "pytest", "-q"], dry_run=dry_run)
 
 
 def _commit_version(version: str, *, dry_run: bool) -> None:
