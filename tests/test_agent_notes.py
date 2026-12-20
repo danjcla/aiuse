@@ -293,7 +293,7 @@ def test_load_active_notes_normalizes_naive_and_aware_datetimes(
     assert (ndir / "future.json").exists()
 
 
-def test_load_active_notes_skips_malformed_and_unwritable_refusals(
+def test_load_active_notes_skips_malformed_and_retains_unwritable_refusal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
@@ -320,7 +320,8 @@ def test_load_active_notes_skips_malformed_and_unwritable_refusals(
     monkeypatch.setattr(agent_notes, "write_note", flaky_write_note)
 
     notes = agent_notes.load_active_notes(now=now, discover_acp=True)
-    assert [n["provider"] for n in notes] == ["good"]
+    assert [n["provider"] for n in notes] == ["unwritable", "good"]
+    assert not (agent_notes.notes_dir() / "unwritable.json").exists()
     assert (agent_notes.notes_dir() / "good.json").is_file()
 
 

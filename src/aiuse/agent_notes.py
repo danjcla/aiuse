@@ -256,8 +256,10 @@ def load_active_notes(
                     operator_action_required=bool(refusal.get("operator_action_required")),
                     usable_now=refusal.get("usable_now"),
                 )
-            except (OSError, ValueError):
+            except ValueError:
                 continue
+            except OSError:
+                pass
             notes.append(refusal)
             known.add(key)
     return notes
