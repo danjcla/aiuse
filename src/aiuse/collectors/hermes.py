@@ -15,8 +15,11 @@ from aiuse.models import (
 def _non_negative_finite_float(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0.0
-    result = float(value)
-    if not math.isfinite(result) or result < 0.0:
+    try:
+        result = float(value)
+    except OverflowError:
+        return 0.0
+    if not math.isfinite(result) or result <= 0.0:
         return 0.0
     return result
 
@@ -45,7 +48,7 @@ def collect_hermes(*, timeout: float = 45.0) -> list[AccountUsage]:
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             continue
 
         if not isinstance(data, dict):

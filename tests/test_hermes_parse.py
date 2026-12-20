@@ -1,8 +1,9 @@
 import json
+import math
 from pathlib import Path
 from typing import Any
 
-from aiuse.collectors.hermes import collect_hermes
+from aiuse.collectors.hermes import _non_negative_finite_float, collect_hermes
 
 
 def test_collect_hermes_empty(tmp_path: Path, monkeypatch: Any) -> None:
@@ -266,3 +267,62 @@ def test_collect_hermes_deterministic_failure_ordering(tmp_path: Path, monkeypat
     assert claude.usage_credits.used == 1.0
     assert claude.error == "failure-c"
     assert "Recorded failures: 3" in claude.notes
+
+
+def test_collect_hermes_handles_huge_int_and_negative_zero(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr("aiuse.collectors.hermes.Path.home", lambda: tmp_path)
+    base_dir = tmp_path / ".local" / "state" / "hermes"
+
+    huge_val = _non_negative_finite_float(10**400)
+    assert huge_val == 0.0
+    assert math.copysign(1.0, huge_val) == 1.0
+
+    neg_zero_val = _non_negative_finite_float(-0.0)
+    assert neg_zero_val == 0.0
+    assert math.copysign(1.0, neg_zero_val) == 1.0
+
+    _write_session(base_dir, "huge-int", f'{{"provider": "anthropic", "estimated_cost_usd": {10**400}}}')
+    _write_session(base_dir, "neg-zero", '{"provider": "openai", "estimated_cost_usd": -0.0}')
+
+    accounts = collect_hermes()
+    assert len(accounts) == 2
+
+    claude = next(a for a in accounts if a.provider == "claude")
+    assert claude.usage_credits is not None
+    assert claude.usage_credits.used == 0.0
+    assert math.copysign(1.0, claude.usage_credits.used) == 1.0
+
+    codex = next(a for a in accounts if a.provider == "codex")
+    assert codex.usage_credits is not None
+    assert codex.usage_credits.used == 0.0
+    assert math.copysign(1.0, codex.usage_credits.used) == 1.0
+
+    _write_session(
+        base_dir,
+        "valid-sibling",
+        json.dumps({"provider": "anthropic", "estimated_cost_usd": 0.25}),
+    )
+
+    accounts = collect_hermes()
+    claude = next(a for a in accounts if a.provider == "claude")
+    assert claude.usage_credits is not None
+    assert claude.usage_credits.used == 0.25
+
+
+def test_collect_hermes_skips_int_max_str_digits_value_error(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr("aiuse.collectors.hermes.Path.home", lambda: tmp_path)
+    base_dir = tmp_path / ".local" / "state" / "hermes"
+
+    _write_session(base_dir, "too-many-digits", f'{{"provider": "grok", "estimated_cost_usd": {"9" * 5000}}}')
+    _write_session(
+        base_dir,
+        "valid-sibling",
+        json.dumps({"provider": "deepseek", "estimated_cost_usd": 1.25}),
+    )
+
+    accounts = collect_hermes()
+    assert len(accounts) == 1
+    deepseek = accounts[0]
+    assert deepseek.provider == "deepseek"
+    assert deepseek.usage_credits is not None
+    assert deepseek.usage_credits.used == 1.25
