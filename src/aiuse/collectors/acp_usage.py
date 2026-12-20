@@ -22,6 +22,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -226,7 +227,7 @@ def _parse_log(path: Path) -> dict[str, Any] | None:
                     continue
                 try:
                     event = json.loads(line)
-                except (json.JSONDecodeError, RecursionError):
+                except (json.JSONDecodeError, RecursionError, ValueError):
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -334,14 +335,30 @@ def _non_negative_finite_float(value: Any) -> float | None:
 def _percents(used: int | None, size: int | None) -> tuple[float | None, float | None]:
     if used is None or size is None or size <= 0:
         return None, None
-    used_percent = round(100.0 * used / size, 2)
-    return used_percent, round(max(0.0, 100.0 - used_percent), 2)
+    try:
+        raw_percent = float(Fraction(used * 100, size))
+    except OverflowError:
+        return None, None
+    if not math.isfinite(raw_percent):
+        return None, None
+    used_percent = round(raw_percent, 2)
+    if not math.isfinite(used_percent):
+        return None, None
+    if used_percent == 0.0:
+        used_percent = 0.0
+    remaining = round(max(0.0, 100.0 - used_percent), 2)
+    if remaining == 0.0:
+        remaining = 0.0
+    return used_percent, remaining
 
 
 def _reading_note(reading: AcpReading) -> str:
     if reading.used is not None and reading.size:
         used_percent, _remaining = _percents(reading.used, reading.size)
-        window = f"{reading.used} / {reading.size} tokens ({used_percent:.1f}% of the context window)"
+        if used_percent is not None:
+            window = f"{reading.used} / {reading.size} tokens ({used_percent:.1f}% of the context window)"
+        else:
+            window = f"{reading.used} / {reading.size} tokens (context window)"
     else:
         window = "no context used/size"
     parts = [
