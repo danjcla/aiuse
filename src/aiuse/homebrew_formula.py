@@ -113,7 +113,8 @@ def prefer_homebrew_formula() -> None:
         if Path(argv0).resolve() == target.resolve():
             return
     except (OSError, RuntimeError, ValueError):
-        pass
+        if os.path.normpath(argv0) == os.path.normpath(os.fspath(target)):
+            return
     package_file: Path | None
     try:
         package_file = Path(__file__).resolve()
@@ -162,8 +163,13 @@ def reexec_target(
         if "Cellar" in mod_path.parts:
             try:
                 mod_path.resolve().relative_to(target.resolve().parent.parent)
-            except (ValueError, OSError, RuntimeError):
+            except ValueError:
                 return target
+            except (OSError, RuntimeError):
+                if not Path(os.path.normpath(os.fspath(mod_path))).is_relative_to(
+                    Path(os.path.normpath(os.fspath(target.parent.parent)))
+                ):
+                    return target
         return None
     if missing and cmd:
         cmd_str = _as_valid_str(cmd)

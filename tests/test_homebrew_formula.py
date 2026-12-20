@@ -275,3 +275,36 @@ def test_reexec_handles_symlink_loop_and_invalid_inputs(monkeypatch, tmp_path: P
 
     monkeypatch.setattr(Path, "exists", fail_exists)
     assert hf.reexec_target(old_mod, argv0="aiuse", prefixes=(prefix,)) is None
+
+
+def test_prefer_skips_lexical_self_reexec_on_symlink_loop(monkeypatch):
+    argv0 = "/opt/homebrew/opt/aiuse/bin/aiuse"
+    target = Path(argv0)
+    monkeypatch.setattr(hf, "formula_command", lambda _argv0: target)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("AIUSE_SKIP_HOMEBREW_FORMULA", raising=False)
+    monkeypatch.setattr(hf.sys, "argv", [argv0, "--status"])
+
+    def fail_resolve(_self: Path) -> Path:
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+    monkeypatch.setattr(hf.os, "execv", lambda *_a: (_ for _ in ()).throw(AssertionError("exec")))
+    hf.prefer_homebrew_formula()
+
+
+def test_reexec_skips_lexical_self_reexec_on_symlink_loop(monkeypatch, tmp_path: Path):
+    cellar_new = tmp_path / "Cellar" / "aiuse" / "3.8.0"
+    current_mod = cellar_new / "libexec/lib/python3.14/site-packages/aiuse/watch.py"
+    current_mod.parent.mkdir(parents=True)
+    current_mod.write_text("# current\n", encoding="utf-8")
+    _formula(cellar_new, with_caam=True)
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("AIUSE_SKIP_HOMEBREW_FORMULA", raising=False)
+
+    def fail_resolve(_self: Path) -> Path:
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+    assert hf.reexec_target(current_mod, argv0="aiuse", prefixes=(cellar_new,)) is None
