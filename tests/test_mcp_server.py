@@ -363,7 +363,12 @@ def test_live_refresh_uses_serve_state_collect_path(monkeypatch: pytest.MonkeyPa
         )
     ]
     calls: list[int] = []
-    monkeypatch.setattr("aiuse.serve.run_collectors", lambda _c: calls.append(1) or snap)
+
+    def _run_collectors(_c: dict[str, Any] | None = None) -> Snapshot:
+        calls.append(1)
+        return snap
+
+    monkeypatch.setattr("aiuse.serve.run_collectors", _run_collectors)
     monkeypatch.setattr("aiuse.serve.analyze_use_or_lose", lambda _s, _c: list(alerts))
     monkeypatch.setattr("aiuse.serve.maybe_local_runtime_alerts", lambda *_a, **_k: [])
     monkeypatch.setattr("aiuse.serve.should_persist_snapshots", lambda _c: False)
@@ -410,15 +415,18 @@ def test_stdio_subprocess_end_to_end(tmp_path: Path) -> None:
 
                 health = await session.call_tool("health", {})
                 assert health.isError is False
+                assert health.structuredContent is not None
                 assert health.structuredContent["service"] == "aiuse"
 
                 suggest = await session.call_tool("suggest", {})
                 assert suggest.isError is False
+                assert suggest.structuredContent is not None
                 assert suggest.structuredContent["source"] == "cache"
                 assert suggest.structuredContent["suggestion"]["provider"] == "codex"
 
                 available = await session.call_tool("available", {})
                 assert available.isError is False
+                assert available.structuredContent is not None
                 assert available.structuredContent["available"][0]["provider"] == "codex"
 
     anyio.run(_run)

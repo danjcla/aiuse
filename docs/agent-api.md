@@ -85,13 +85,13 @@ The SDK is imported lazily so every other `aiuse` command works without it.
 second scoring path, no routing, no leases, no credentials in output, and no
 listening port.
 
-| Tool        | Matches                  | Arguments                       |
-| ----------- | ------------------------ | ------------------------------- |
-| `health`    | `GET /v1/health`         | none                            |
-| `suggest`   | `GET /v1/suggest`        | `refresh` (bool, default false) |
-| `ladder`    | `GET /v1/ladder`         | `refresh` (bool, default false) |
-| `status`    | `GET /v1/status`         | `refresh` (bool, default false) |
-| `snapshot`  | `GET /v1/snapshot`       | `refresh` (bool, default false) |
+| Tool        | Matches                    | Arguments                       |
+| ----------- | -------------------------- | ------------------------------- |
+| `health`    | `GET /v1/health`           | none                            |
+| `suggest`   | `GET /v1/suggest`          | `refresh` (bool, default false) |
+| `ladder`    | `GET /v1/ladder`           | `refresh` (bool, default false) |
+| `status`    | `GET /v1/status`           | `refresh` (bool, default false) |
+| `snapshot`  | `GET /v1/snapshot`         | `refresh` (bool, default false) |
 | `available` | `aiuse --available --json` | `refresh` (bool, default false) |
 
 Each successful result returns both `structuredContent` and the same JSON as
