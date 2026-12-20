@@ -33,11 +33,26 @@ def _single_line_text(value: object, fallback: str = "") -> str:
     return collapsed or fallback
 
 
+_REQUIRED_ALERT_ATTRS = (
+    "kind",
+    "urgency",
+    "provider",
+    "account",
+    "window_label",
+    "remaining_percent",
+    "days_until_reset",
+    "score",
+    "window_minutes",
+    "plan",
+    "pace",
+)
+
+
 def _coerce_alerts(alerts: object) -> list[UseOrLoseAlert] | None:
     """Materialize a non-string iterable of alert-like objects once."""
     if alerts is None or isinstance(alerts, (str, bytes, bytearray, memoryview)) or not isinstance(alerts, Iterable):
         return None
-    return [a for a in alerts if a is not None and hasattr(a, "kind") and hasattr(a, "urgency")]
+    return [a for a in alerts if a is not None and all(hasattr(a, attr) for attr in _REQUIRED_ALERT_ATTRS)]
 
 
 def _coerce_config(config: object) -> dict[str, Any] | None:
@@ -111,7 +126,6 @@ def format_suggestion_line(alert: UseOrLoseAlert | None) -> str:
     who = _single_line_text(alert.account, "default")
     label = _single_line_text(alert.window_label, "window")
     rem = _finite_float(alert.remaining_percent)
-    rem_val = 0.0 if rem is None else rem
     when = _finite_float(alert.days_until_reset)
     if when is None:
         when_s = "reset time unknown"
@@ -120,11 +134,12 @@ def format_suggestion_line(alert: UseOrLoseAlert | None) -> str:
         when_s = f"within ~{hours}h"
     else:
         when_s = f"within {when:.1f} days"
-    used = max(0.0, 100.0 - rem_val)
-    used = 0.0 if used == 0.0 else used
+    if rem is None:
+        usage_s = "?% used / ?% left"
+    else:
+        used = max(0.0, 100.0 - rem)
+        used = 0.0 if used == 0.0 else used
+        usage_s = f"{used:.0f}% used / {rem:.0f}% left"
     score = _finite_float(alert.score)
-    score_val = 0.0 if score is None else score
-    return (
-        f"suggest: {name} · {who} · {label}: {used:.0f}% used / {rem_val:.0f}% left"
-        f" · use {when_s} · score {score_val:.0f}"
-    )
+    score_s = "?" if score is None else f"{score:.0f}"
+    return f"suggest: {name} · {who} · {label}: {usage_s} · use {when_s} · score {score_s}"

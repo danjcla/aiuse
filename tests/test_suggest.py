@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -161,8 +161,41 @@ def test_pick_suggestion_rejects_invalid_alerts_container(bad_alerts: Any):
 
 def test_pick_suggestion_ignores_malformed_elements():
     burn = _burn(70.0)
-    mixed: list[Any] = [None, object(), "bad", burn]
+    partial_burn_stub = SimpleNamespace(kind="burn", urgency=Urgency.HIGH)
+    partial_conserve_stub = SimpleNamespace(kind="conserve", urgency=Urgency.HIGH)
+    missing_remaining_stub = SimpleNamespace(
+        kind="burn",
+        urgency=Urgency.HIGH,
+        provider="claude",
+        account="a@x.com",
+        window_label="claude weekly",
+        days_until_reset=2.0,
+        score=99.0,
+        window_minutes=None,
+        plan=None,
+        pace=None,
+    )
+    missing_sort_stub = SimpleNamespace(
+        kind="burn",
+        urgency=Urgency.HIGH,
+        provider="claude",
+        account="a@x.com",
+        window_label="claude weekly",
+        remaining_percent=80.0,
+        days_until_reset=2.0,
+    )
+    mixed: list[Any] = [
+        None,
+        object(),
+        "bad",
+        partial_burn_stub,
+        partial_conserve_stub,
+        missing_remaining_stub,
+        missing_sort_stub,
+        burn,
+    ]
     assert pick_suggestion(mixed) is burn
+    assert pick_suggestion([partial_burn_stub]) is None
 
 
 @pytest.mark.parametrize("bad_config", ["bad", 123, ["not", "a", "mapping"]])
@@ -200,13 +233,28 @@ def test_format_suggestion_line_guards_days_until_reset(days: Any, expected: str
     assert "inf days" not in line.lower()
 
 
-@pytest.mark.parametrize("bad_num", [float("-inf"), float("inf"), float("nan"), 10**400, True, -0.0])
-def test_format_suggestion_line_guards_remaining_and_score(bad_num: Any):
+@pytest.mark.parametrize(
+    ("bad_num", "expected_usage", "expected_score"),
+    [
+        (float("-inf"), "?% used / ?% left", "score ?"),
+        (float("inf"), "?% used / ?% left", "score ?"),
+        (float("nan"), "?% used / ?% left", "score ?"),
+        (10**400, "?% used / ?% left", "score ?"),
+        (True, "?% used / ?% left", "score ?"),
+        (-0.0, "100% used / 0% left", "score 0"),
+    ],
+)
+def test_format_suggestion_line_guards_remaining_and_score(
+    bad_num: Any,
+    expected_usage: str,
+    expected_score: str,
+):
     alert: Any = _burn(bad_num, rem=bad_num)
     line = format_suggestion_line(alert)
-    assert "100% used / 0% left" in line
-    assert "score 0" in line
+    assert expected_usage in line
+    assert expected_score in line
     assert "-0%" not in line
+    assert "score -0" not in line
     assert "nan%" not in line.lower()
     assert "inf%" not in line.lower()
 
