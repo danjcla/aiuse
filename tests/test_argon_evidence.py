@@ -572,14 +572,14 @@ def test_record_readings_rejects_invalid_paths(tmp_path):
 
     class _BytesPath:
         def __fspath__(self) -> bytes:
-            return b"/tmp/argon.json"
+            return b"argon.json"
 
     class _BadPath:
         def __fspath__(self):
             raise TypeError("bad fspath")
 
     invalid_paths = [
-        b"/tmp/argon.json",
+        b"argon.json",
         f"{tmp_path}/bad\x00.json",
         "~",
         "~/argon.json",
@@ -787,3 +787,74 @@ def test_write_uses_unique_tmp_files_ending_in_tmp(monkeypatch):
     assert all(name.endswith(".tmp") for name in names)
     assert stale.read_text(encoding="utf-8") == "stale"
     assert [p.name for p in store_path().parent.iterdir() if p.name.endswith(".tmp")] == [stale.name]
+
+
+def test_store_path_helpers_reject_tilde_user_empty_home_leading_space_and_unexpanded_expanduser(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from aiuse.analysis.argon_evidence import _FALLBACK_STORE, _expand_store_path, _resolve_store_path
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    default_expected = fake_home / ".local" / "state" / "aiuse" / "argon-evidence.json"
+
+    assert _resolve_store_path("~nosuchuser/argon.json") is None
+    assert _expand_store_path("~nosuchuser/argon.json") is None
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "~nosuchuser/argon.json")
+    assert store_path() == default_expected
+
+    assert _resolve_store_path("  ~/argon.json") is None
+    assert _expand_store_path("  ~/argon.json") is None
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "  ~/argon.json")
+    assert store_path() == default_expected
+
+    monkeypatch.setenv("HOME", "")
+    assert _resolve_store_path("~/argon.json") is None
+    assert _expand_store_path("~/argon.json") is None
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "~/argon.json")
+    assert store_path() == _FALLBACK_STORE
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "expanduser", lambda _self: Path("~still-unexpanded/argon.json"))
+    assert _expand_store_path("~/argon.json") is None
+    assert _expand_store_path("~nosuchuser/argon.json") is None
+    assert _resolve_store_path("~/argon.json") is None
+    assert _resolve_store_path("~nosuchuser/argon.json") is None
+    monkeypatch.setenv("AIUSE_ARGON_EVIDENCE_STORE", "~/argon.json")
+    assert store_path() == _FALLBACK_STORE
+
+    for exc_type in (ValueError, OSError):
+
+        def _raise(_self, _exc=exc_type):
+            raise _exc("bad home")
+
+        monkeypatch.setattr(Path, "expanduser", _raise)
+        assert _expand_store_path("~/argon.json") is None
+        assert store_path() == _FALLBACK_STORE
+
+
+def test_load_refuses_symlink_pointing_to_valid_store(tmp_path):
+    from aiuse.analysis.argon_evidence import _load
+
+    key = account_key("antigravity", "acct")
+    valid_payload = json.dumps(
+        {
+            "schema_version": 1,
+            "accounts": {
+                key: {
+                    "absent_since": (T0 - timedelta(hours=9)).isoformat(),
+                    "last_reading": (T0 - timedelta(hours=1)).isoformat(),
+                    "readings_absent": 3,
+                }
+            },
+        }
+    )
+    target = tmp_path / "real.json"
+    target.write_text(valid_payload, encoding="utf-8")
+    assert key in _load(target, T0)
+
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    assert _load(link, T0) == {}
+    assert link.is_symlink()

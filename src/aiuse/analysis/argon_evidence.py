@@ -65,15 +65,19 @@ _NON_ITERABLE_TYPES = (str, bytes, bytearray, memoryview, Mapping)
 
 
 def _expand_store_path(raw: str) -> Path | None:
+    if "\x00" in raw:
+        return None
     stripped = raw.strip()
-    if not stripped or "\x00" in stripped:
+    if not stripped or (raw != stripped and stripped.startswith("~")):
+        return None
+    if (stripped == "~" or stripped.startswith("~/")) and not os.environ.get("HOME"):
         return None
     try:
         expanded = Path(stripped).expanduser()
-    except RuntimeError:
+    except (RuntimeError, ValueError, OSError):
         return None
     expanded_text = os.fspath(expanded)
-    if not expanded_text or "\x00" in expanded_text or expanded_text == "~" or expanded_text.startswith("~/"):
+    if not expanded_text or "\x00" in expanded_text or expanded_text.startswith("~"):
         return None
     return expanded
 
@@ -96,10 +100,10 @@ def _resolve_store_path(path: object) -> Path | None:
         raw = os.fspath(path)
     except TypeError:
         return None
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or "\x00" in raw:
         return None
     stripped = raw.strip()
-    if not stripped or "\x00" in raw or stripped == "~" or stripped.startswith("~/"):
+    if not stripped or stripped.startswith("~"):
         return None
     return Path(raw)
 
@@ -197,7 +201,7 @@ def _load(path: Path, now: datetime) -> dict[str, dict[str, Any]]:
         return {}
     fd: int | None = None
     try:
-        fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC | _O_NOFOLLOW)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return {}
         chunks: list[bytes] = []
