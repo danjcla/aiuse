@@ -351,6 +351,38 @@ def test_client_sanitizes_invalid_timeout(monkeypatch, bad_timeout):
     assert 40.0 < captured["timeout"] <= 45.0
 
 
+@pytest.mark.parametrize("huge_timeout", [5_000_000.0, 9_300_000_000.0, 1e308, 3600.1])
+def test_client_caps_excessive_finite_timeout(monkeypatch, huge_timeout):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    captured = {}
+
+    def run(argv, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, '{"Account":"828035973072"}', "")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", run)
+    c = BedrockCostClient(timeout=huge_timeout, env={})
+    assert c.account_id() == ACCOUNT
+    assert math.isfinite(captured["timeout"])
+    assert 3590.0 < captured["timeout"] <= 3600.0
+
+
+@pytest.mark.parametrize("valid_timeout", [45, 3600.0])
+def test_client_preserves_valid_timeout(monkeypatch, valid_timeout):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    captured = {}
+
+    def run(argv, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, '{"Account":"828035973072"}', "")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", run)
+    c = BedrockCostClient(timeout=valid_timeout, env={})
+    assert c.account_id() == ACCOUNT
+    assert math.isfinite(captured["timeout"])
+    assert valid_timeout - 5.0 < captured["timeout"] <= valid_timeout
+
+
 def test_run_handles_invalid_utf8_subprocess_output(monkeypatch):
     monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
     c = BedrockCostClient(env={})
@@ -385,6 +417,18 @@ def test_run_wraps_subprocess_value_error(monkeypatch):
 
     monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", fail)
     with pytest.raises(CollectorError, match="ValueError"):
+        c.account_id()
+
+
+def test_run_wraps_subprocess_overflow_error(monkeypatch):
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.shutil.which", lambda *a, **k: "/usr/bin/aws")
+    c = BedrockCostClient(env={})
+
+    def fail(argv, **kwargs):
+        raise OverflowError("timeout is too large")
+
+    monkeypatch.setattr("aiuse.collectors.bedrock_cost.subprocess.run", fail)
+    with pytest.raises(CollectorError, match="OverflowError"):
         c.account_id()
 
 

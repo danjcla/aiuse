@@ -37,8 +37,11 @@ _MANAGED_EXEC = (
 )
 
 
+_MAX_TIMEOUT = 3600.0
+
+
 def _safe_timeout(timeout: object, default: float = 45.0) -> float:
-    """Return a positive finite timeout in seconds, falling back to default."""
+    """Return a positive finite timeout in seconds capped at _MAX_TIMEOUT."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         return default
     try:
@@ -47,7 +50,7 @@ def _safe_timeout(timeout: object, default: float = 45.0) -> float:
         return default
     if not math.isfinite(value) or value <= 0:
         return default
-    return value
+    return min(value, _MAX_TIMEOUT)
 
 
 class BedrockCostClient:
@@ -100,7 +103,7 @@ class BedrockCostClient:
                 check=False,
                 start_new_session=True,
             )
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        except (OSError, subprocess.SubprocessError, ValueError, OverflowError) as exc:
             raise CollectorError(f"Bedrock AWS CLI failed ({type(exc).__name__})") from exc
         if proc.returncode:
             diagnostic = (proc.stderr or "").casefold()
