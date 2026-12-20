@@ -101,7 +101,7 @@ def test_split_ceiling_subrows_order_is_deterministic_and_last_wins():
     )
     for seed in ("0", "1", "42", "1337"):
         env = {**os.environ, "PYTHONHASHSEED": seed}
-        out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True)
+        out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True, timeout=15)
         assert out.strip() == "third-party,auto"
 
 
@@ -203,6 +203,46 @@ def test_negative_zero_normalized_and_fraction_supported():
     frac_auto: Any = _StubWindow("auto", "secondary", Fraction(141, 2))
     frac_total: Any = _StubWindow("total", "primary", Fraction(57, 2))
     assert effective_remaining(frac_auto, "cursor", [frac_total, frac_auto]) == (28.5, True)
+
+
+def test_negative_finite_percentages_clamped_to_zero():
+    from aiuse.models import AccountUsage
+    from aiuse.report import _cursor_matrix_used_percent
+
+    neg_auto = _win("auto", "secondary", -5.0)
+    pos_total = _win("total", "primary", 50.0)
+    eff_own, binding_own = effective_remaining(neg_auto, "cursor", [pos_total, neg_auto])
+    assert eff_own is not None and eff_own == 0.0
+    assert math.copysign(1.0, eff_own) == 1.0
+    assert binding_own is False
+    assert ceiling_binding_note(neg_auto, "cursor", [pos_total, neg_auto]) is None
+    acc_own = AccountUsage(source="codexbar", provider="cursor", windows=[pos_total, neg_auto])
+    assert _cursor_matrix_used_percent(acc_own, neg_auto, 100.0) == 100.0
+
+    pos_auto = _win("auto", "secondary", 50.0)
+    neg_total = _win("total", "primary", -5.0)
+    eff_cap, binding_cap = effective_remaining(pos_auto, "cursor", [neg_total, pos_auto])
+    assert eff_cap is not None and eff_cap == 0.0
+    assert math.copysign(1.0, eff_cap) == 1.0
+    assert binding_cap is True
+    note_cap = ceiling_binding_note(pos_auto, "cursor", [neg_total, pos_auto])
+    assert note_cap == "auto: own 50% left, capped by total at 0% — total binds"
+    assert "-5%" not in note_cap and "-0%" not in note_cap
+    acc_cap = AccountUsage(source="codexbar", provider="cursor", windows=[neg_total, pos_auto])
+    assert _cursor_matrix_used_percent(acc_cap, pos_auto, 50.0) == 100.0
+
+    deeper_neg_total = _win("total", "primary", -10.0)
+    eff_both, binding_both = effective_remaining(neg_auto, "cursor", [deeper_neg_total, neg_auto])
+    assert eff_both is not None and eff_both == 0.0
+    assert math.copysign(1.0, eff_both) == 1.0
+    assert binding_both is False
+    assert ceiling_binding_note(neg_auto, "cursor", [deeper_neg_total, neg_auto]) is None
+
+    neg_frac_auto: Any = _StubWindow("auto", "secondary", Fraction(-5, 2))
+    eff_frac, binding_frac = effective_remaining(neg_frac_auto, "cursor", [pos_total, neg_frac_auto])
+    assert eff_frac is not None and eff_frac == 0.0
+    assert math.copysign(1.0, eff_frac) == 1.0
+    assert binding_frac is False
 
 
 def test_none_and_malformed_window_objects():

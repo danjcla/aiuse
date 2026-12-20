@@ -43,7 +43,8 @@ def _finite_float(value: object) -> float | None:
         return None
     if not math.isfinite(num):
         return None
-    return 0.0 if num == 0.0 else num
+    # Clamp negative remaining percentages (and -0.0) to +0.0 to match QuotaWindow.remaining().
+    return 0.0 if num <= 0.0 else num
 
 
 def _sanitize_label(value: object) -> str:
