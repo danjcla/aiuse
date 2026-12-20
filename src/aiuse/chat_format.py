@@ -90,20 +90,25 @@ def _finite_float(value: object) -> float | None:
     return num
 
 
-def _normalize_utc(dt: datetime) -> datetime:
-    """Attach UTC tzinfo to naive datetimes without altering aware datetimes."""
-    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
+def _normalize_utc(dt: datetime) -> datetime | None:
+    """Normalize naive or aware datetimes to UTC, returning None on invalid tzinfo."""
+    try:
+        if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (TypeError, OverflowError, ValueError):
+        return None
 
 
 def _safe_dt_lt(a: datetime | None, b: datetime | None) -> bool:
-    """Compare datetimes safely, normalizing naive inputs to UTC."""
+    """Compare datetimes safely, normalizing inputs to UTC."""
     if a is None or b is None:
         return False
-    na = _normalize_utc(a)
-    nb = _normalize_utc(b)
     try:
+        na = _normalize_utc(a)
+        nb = _normalize_utc(b)
+        if na is None or nb is None:
+            return False
         return na < nb
     except (TypeError, OverflowError, ValueError):
         return False
@@ -113,10 +118,12 @@ def _safe_timestamp(dt: datetime | None) -> float:
     """Return POSIX timestamp for sorting, mapping None or invalid dates to +inf."""
     if dt is None:
         return float("inf")
-    norm = _normalize_utc(dt)
     try:
+        norm = _normalize_utc(dt)
+        if norm is None:
+            return float("inf")
         ts = norm.timestamp()
-    except (OverflowError, OSError, ValueError):
+    except (OverflowError, OSError, TypeError, ValueError):
         return float("inf")
     return ts if math.isfinite(ts) else float("inf")
 
@@ -131,8 +138,11 @@ def _safe_format_clock(
     if when is None:
         return "?"
     try:
-        return _sanitize_text(format_clock(_normalize_utc(when), date=date, weekday=weekday))
-    except (OverflowError, OSError, ValueError):
+        norm = _normalize_utc(when)
+        if norm is None:
+            return "?"
+        return _sanitize_text(format_clock(norm, date=date, weekday=weekday))
+    except (OverflowError, OSError, TypeError, ValueError):
         return "?"
 
 
@@ -144,7 +154,11 @@ def _safe_exhaustion_lead_seconds(
     if exhaust_at is None or resets_at is None:
         return None
     try:
-        return _finite_float(exhaustion_lead_seconds(_normalize_utc(exhaust_at), _normalize_utc(resets_at)))
+        norm_exhaust = _normalize_utc(exhaust_at)
+        norm_resets = _normalize_utc(resets_at)
+        if norm_exhaust is None or norm_resets is None:
+            return None
+        return _finite_float(exhaustion_lead_seconds(norm_exhaust, norm_resets))
     except (TypeError, OverflowError, ValueError):
         return None
 
@@ -164,9 +178,11 @@ def _safe_days_until_reset(window: QuotaWindow, now: datetime | None) -> float |
     """Compute days until reset safely across naive and aware datetimes."""
     if window.resets_at is None:
         return None
-    ref = _normalize_utc(now) if now is not None else datetime.now(timezone.utc)
-    resets = _normalize_utc(window.resets_at)
     try:
+        ref = _normalize_utc(now) if now is not None else datetime.now(timezone.utc)
+        resets = _normalize_utc(window.resets_at)
+        if ref is None or resets is None:
+            return None
         return _finite_float((resets - ref).total_seconds() / 86400.0)
     except (TypeError, OverflowError, ValueError):
         return None
@@ -179,12 +195,15 @@ def _safe_window_pace(window: QuotaWindow, now: datetime | None) -> tuple[int | 
     rem = _finite_float(window.remaining())
     if rem is None or rem <= 0 or window.resets_at is None:
         return None, False
-    norm_now = _normalize_utc(now)
-    if window.resets_at.tzinfo is None or window.resets_at.tzinfo.utcoffset(window.resets_at) is None:
-        from dataclasses import replace
-
-        window = replace(window, resets_at=_normalize_utc(window.resets_at))
     try:
+        norm_now = _normalize_utc(now)
+        norm_reset = _normalize_utc(window.resets_at)
+        if norm_now is None or norm_reset is None:
+            return None, False
+        if norm_reset is not window.resets_at:
+            from dataclasses import replace
+
+            window = replace(window, resets_at=norm_reset)
         return window_pace(window, norm_now)
     except (TypeError, OverflowError, ValueError):
         return None, False
@@ -194,21 +213,26 @@ def _safe_overall_pace(windows: list[QuotaWindow], now: datetime | None) -> tupl
     """Compute overall pace safely across windows with possibly naive or non-finite fields."""
     if now is None or not windows:
         return None, False
-    norm_now = _normalize_utc(now)
-    safe_windows: list[QuotaWindow] = []
-    for window in windows:
-        rem = _finite_float(window.remaining())
-        if rem is None or rem <= 0 or window.resets_at is None:
-            continue
-        if window.resets_at.tzinfo is None or window.resets_at.tzinfo.utcoffset(window.resets_at) is None:
-            from dataclasses import replace
-
-            safe_windows.append(replace(window, resets_at=_normalize_utc(window.resets_at)))
-        else:
-            safe_windows.append(window)
-    if not safe_windows:
-        return None, False
     try:
+        norm_now = _normalize_utc(now)
+        if norm_now is None:
+            return None, False
+        safe_windows: list[QuotaWindow] = []
+        for window in windows:
+            rem = _finite_float(window.remaining())
+            if rem is None or rem <= 0 or window.resets_at is None:
+                continue
+            norm_reset = _normalize_utc(window.resets_at)
+            if norm_reset is None:
+                continue
+            if norm_reset is not window.resets_at:
+                from dataclasses import replace
+
+                safe_windows.append(replace(window, resets_at=norm_reset))
+            else:
+                safe_windows.append(window)
+        if not safe_windows:
+            return None, False
         return overall_pace(safe_windows, norm_now)
     except (TypeError, OverflowError, ValueError):
         return None, False

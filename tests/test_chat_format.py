@@ -13,7 +13,7 @@ Covers the full spec from https://github.com/frdminc/aiuse/issues/29:
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from types import MappingProxyType
 from typing import Any
 
@@ -30,12 +30,20 @@ from aiuse.chat_format import (
     _format_remaining,
     _grant_fragment,
     _monthly_pacing_note,
+    _normalize_utc,
     _pace_emoji,
     _prepaid_sort_key,
     _projected_exhaustion_before_reset,
     _projection_disagrees_with_ratio,
     _remaining_emoji,
     _render_prepaid_row,
+    _safe_days_until_reset,
+    _safe_dt_lt,
+    _safe_exhaustion_lead_seconds,
+    _safe_format_clock,
+    _safe_overall_pace,
+    _safe_timestamp,
+    _safe_window_pace,
     _select_long_cycle_highlights,
     _WindowRow,
     pace_interpretation,
@@ -1526,6 +1534,57 @@ class TestTimezoneNormalizationAndOrdering:
         assert len(alert_items) == 1
         assert "`?`" in alert_items[0]
         assert "exhausted" not in alert_items[0]
+
+    def test_misbehaving_tzinfo_never_raises(self):
+        class _BoomTZ(tzinfo):
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+
+            def utcoffset(self, dt: datetime | None) -> timedelta | None:
+                raise self._exc
+
+            def dst(self, dt: datetime | None) -> timedelta | None:
+                return None
+
+            def tzname(self, dt: datetime | None) -> str | None:
+                return "BOOM"
+
+        good_win = _window("weekly", remaining=50.0, resets_hours=48.0, window_minutes=10080)
+        expected_good_pace = _safe_window_pace(good_win, NOW)
+
+        for exc in (OverflowError("boom tz"), ValueError("bad offset")):
+            boom_dt = datetime(2026, 8, 5, 1, 0, 0, tzinfo=_BoomTZ(exc))
+            boom_win = QuotaWindow(label="boom", remaining_percent=50.0, resets_at=boom_dt, window_minutes=10080)
+
+            assert _normalize_utc(boom_dt) is None
+            assert _safe_dt_lt(boom_dt, NOW) is False
+            assert _safe_dt_lt(NOW, boom_dt) is False
+            assert _safe_timestamp(boom_dt) == float("inf")
+            assert _safe_format_clock(boom_dt) == "?"
+            assert _safe_exhaustion_lead_seconds(boom_dt, NOW) is None
+            assert _safe_exhaustion_lead_seconds(NOW, boom_dt) is None
+            assert _safe_days_until_reset(boom_win, NOW) is None
+            assert _safe_days_until_reset(good_win, boom_dt) is None
+            assert _safe_window_pace(boom_win, NOW) == (None, False)
+            assert _safe_window_pace(good_win, boom_dt) == (None, False)
+            assert _safe_overall_pace([boom_win], NOW) == (None, False)
+            assert _safe_overall_pace([good_win], boom_dt) == (None, False)
+            assert _safe_overall_pace([boom_win, good_win], NOW) == expected_good_pace
+
+    def test_aware_extreme_astimezone_overflow_never_raises(self):
+        # Converting 0001-01-01T00:00+02:00 to UTC underflows datetime.min.
+        extreme_dt = datetime(1, 1, 1, 0, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+        extreme_win = QuotaWindow(label="extreme", remaining_percent=50.0, resets_at=extreme_dt, window_minutes=10080)
+
+        assert _normalize_utc(extreme_dt) is None
+        assert _safe_dt_lt(extreme_dt, NOW) is False
+        assert _safe_dt_lt(NOW, extreme_dt) is False
+        assert _safe_timestamp(extreme_dt) == float("inf")
+        assert _safe_format_clock(extreme_dt) == "?"
+        assert _safe_exhaustion_lead_seconds(extreme_dt, NOW) is None
+        assert _safe_days_until_reset(extreme_win, NOW) is None
+        assert _safe_window_pace(extreme_win, NOW) == (None, False)
+        assert _safe_overall_pace([extreme_win], NOW) == (None, False)
 
 
 class TestControlCharSanitization:
