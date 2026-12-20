@@ -47,6 +47,7 @@ _MAX_LOG_BYTES = 2 * 1024 * 1024
 _MAX_HISTORY_HOURS = 24.0 * 365.0
 _MAX_HISTORY_MAX = 1000
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _NON_ITERABLE_TYPES = (str, bytes, bytearray, memoryview, Mapping)
 
@@ -87,8 +88,33 @@ def _safe_iterable(value: object) -> Iterable[object]:
     return ()
 
 
+def _expand_dir_path(path_str: str) -> Path | None:
+    if not path_str or "\x00" in path_str:
+        return None
+    stripped = path_str.lstrip()
+    if stripped.startswith("~") and path_str != stripped:
+        return None
+    if path_str == "~" or path_str.startswith("~/"):
+        if not os.environ.get("HOME", "").strip():
+            return None
+    try:
+        expanded = Path(path_str).expanduser()
+    except (RuntimeError, ValueError, OSError):
+        return None
+    expanded_str = str(expanded)
+    if expanded_str.startswith("~"):
+        return None
+    return expanded
+
+
 def _resolve_dir(raw: object) -> Path | None:
     if raw is None:
+        raw_override = os.environ.get("AIUSE_ACP_LOG_DIR", "")
+        if raw_override.strip():
+            if _expand_dir_path(raw_override) is None:
+                return None
+        elif not os.environ.get("HOME", "").strip():
+            return None
         try:
             candidate: object = default_acp_log_dir()
         except (RuntimeError, OSError, ValueError):
@@ -99,22 +125,15 @@ def _resolve_dir(raw: object) -> Path | None:
         return None
     try:
         path_str = os.fspath(candidate)
-    except TypeError:
+    except (TypeError, ValueError):
         return None
-    if not isinstance(path_str, str) or not path_str or "\x00" in path_str:
+    if not isinstance(path_str, str):
         return None
-    try:
-        expanded = Path(path_str).expanduser()
-    except (RuntimeError, ValueError):
-        return None
-    expanded_str = str(expanded)
-    if expanded_str == "~" or expanded_str.startswith("~/"):
-        return None
-    return expanded
+    return _expand_dir_path(path_str)
 
 
 def _read_bounded_text(path: Path, max_bytes: int = _MAX_LOG_BYTES) -> str | None:
-    flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC
+    flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC | _O_NOFOLLOW
     try:
         fd = os.open(path, flags)
     except (OSError, ValueError):
@@ -339,13 +358,13 @@ def scan_acp_pool_activity(
         with os.scandir(root) as it:
             for entry in it:
                 try:
-                    if not entry.is_file():
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                         continue
                     if not entry.name.endswith((".jsonl", ".stderr")):
                         continue
                     if _LOG_NAME.match(entry.name) is None:
                         continue
-                    mtime = entry.stat().st_mtime
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
                 except OSError:
                     continue
                 if not math.isfinite(mtime) or mtime < mtime_floor:

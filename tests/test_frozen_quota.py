@@ -279,10 +279,58 @@ def test_filename_start_models_and_event_times_guards() -> None:
 
 
 def test_resolve_dir_rejects_invalid_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    class BadFspathValue:
+        def __fspath__(self) -> str:
+            raise ValueError("bad fspath value")
+
+    class BadFspathType:
+        def __fspath__(self) -> str:
+            raise TypeError("bad fspath type")
+
+    class BytesFspath:
+        def __fspath__(self) -> bytes:
+            return b"acp-logs"
+
+    monkeypatch.delenv("AIUSE_ACP_LOG_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
     assert _resolve_dir("") is None
     assert _resolve_dir("bad\x00dir") is None
-    assert _resolve_dir(b"/tmp") is None
+    assert _resolve_dir(b"acp-logs") is None
     assert _resolve_dir(123) is None
+    assert _resolve_dir(BadFspathValue()) is None
+    assert _resolve_dir(BadFspathType()) is None
+    assert _resolve_dir(BytesFspath()) is None
+    assert _resolve_dir("  ~/logs") is None
+    assert _resolve_dir("\t~") is None
+    assert _resolve_dir("  ~nosuchuser/logs") is None
+    assert _resolve_dir("~nosuchuser/logs") is None
+
+    # Empty, whitespace-only, or unset HOME rejects ~, ~/, and default dir.
+    for empty_home in (None, "", "   "):
+        if empty_home is None:
+            monkeypatch.delenv("HOME", raising=False)
+        else:
+            monkeypatch.setenv("HOME", empty_home)
+        monkeypatch.delenv("AIUSE_ACP_LOG_DIR", raising=False)
+        assert _resolve_dir("~") is None
+        assert _resolve_dir("~/acp-run") is None
+        assert _resolve_dir(None) is None
+        monkeypatch.setenv("AIUSE_ACP_LOG_DIR", "~/acp-override")
+        assert _resolve_dir(None) is None
+        monkeypatch.setenv("AIUSE_ACP_LOG_DIR", "  ~/acp-override")
+        assert _resolve_dir(None) is None
+        monkeypatch.setenv("AIUSE_ACP_LOG_DIR", str(tmp_path))
+        assert _resolve_dir(None) == tmp_path
+
+    # Leading-whitespace ~ and unexpanded ~user in AIUSE_ACP_LOG_DIR are rejected even with HOME set.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for bad_env in ("  ~/logs", "\t~", "~nosuchuser/logs"):
+        monkeypatch.setenv("AIUSE_ACP_LOG_DIR", bad_env)
+        assert _resolve_dir(None) is None
+
+    monkeypatch.delenv("AIUSE_ACP_LOG_DIR", raising=False)
+    assert _resolve_dir("~/acp-run") == tmp_path / "acp-run"
 
     def raise_runtime(self: Path) -> Path:
         raise RuntimeError("no home")
@@ -290,9 +338,19 @@ def test_resolve_dir_rejects_invalid_paths(monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setattr(Path, "expanduser", raise_runtime)
     assert _resolve_dir("~/acp-run") is None
 
+    def raise_oserror(self: Path) -> Path:
+        raise OSError("pwd lookup failed")
+
+    monkeypatch.setattr(Path, "expanduser", raise_oserror)
+    assert _resolve_dir("~nosuchuser/logs") is None
+
     monkeypatch.setattr(Path, "expanduser", lambda self: self)
     assert _resolve_dir("~") is None
     assert _resolve_dir("~/acp-run") is None
+    assert _resolve_dir("~nosuchuser/logs") is None
+    monkeypatch.setenv("AIUSE_ACP_LOG_DIR", "~nosuchuser/logs")
+    assert _resolve_dir(None) is None
+    monkeypatch.delenv("AIUSE_ACP_LOG_DIR", raising=False)
     assert _resolve_dir(tmp_path) == tmp_path
 
     def raise_default() -> Path:
@@ -309,10 +367,13 @@ def test_scan_scandir_context_manager_closes_on_error(monkeypatch: pytest.Monkey
         name = _log_name(NOW)
         path = str(tmp_path / name)
 
-        def is_file(self) -> bool:
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
             return True
 
-        def stat(self) -> os.stat_result:
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
             raise RuntimeError("unexpected stat failure")
 
     class FakeScanDir:
@@ -350,20 +411,26 @@ def test_scan_skips_entry_oserror_and_handles_mtime_fallback_error(
         name = good_name
         path = str(good_path)
 
-        def is_file(self) -> bool:
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
             return True
 
-        def stat(self) -> os.stat_result:
-            return good_path.stat()
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            return good_path.stat(follow_symlinks=follow_symlinks)
 
     class BrokenEntry:
         name = _log_name(turn_when, pid=8)
         path = str(tmp_path / name)
 
-        def is_file(self) -> bool:
+        def is_symlink(self) -> bool:
             raise OSError("vanished")
 
-        def stat(self) -> os.stat_result:
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            raise OSError("vanished")
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
             raise OSError("vanished")
 
     class FakeScanDir:
@@ -445,6 +512,110 @@ def test_bounded_tail_read_and_fifo_refusal(tmp_path: Path) -> None:
         os.mkfifo(fifo_path)
         assert _read_bounded_text(fifo_path) is None
         assert scan_acp_pool_activity(since=NOW - timedelta(hours=1), until=NOW, log_dir=fifo_dir) == set()
+
+
+def test_symlinked_log_file_refused_and_skipped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    turn_when = NOW - timedelta(minutes=15)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    target = outside_dir / _log_name(turn_when, pid=13)
+    target.write_text(
+        json.dumps(
+            {"t": turn_when.timestamp(), "kind": "set_config", "data": {"id": "model", "value": "claude-opus-5-5"}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    link_path = log_dir / _log_name(turn_when, pid=14)
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlinks unavailable on this platform")
+    link_path.symlink_to(target)
+
+    seen_flags: list[int] = []
+    real_open = os.open
+
+    def spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        seen_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    assert _read_bounded_text(link_path) is None
+    if hasattr(os, "O_NOFOLLOW"):
+        assert len(seen_flags) == 1
+        assert seen_flags[0] & os.O_NOFOLLOW
+    assert scan_acp_pool_activity(since=NOW - timedelta(hours=1), until=NOW, log_dir=log_dir) == set()
+    if hasattr(os, "O_NOFOLLOW"):
+        assert len(seen_flags) == 1
+
+    # Even if a DirEntry race bypasses is_symlink(), follow_symlinks=False must be passed to is_file/stat.
+    follow_calls: list[tuple[str, bool]] = []
+
+    class RecordingEntry:
+        name = _log_name(turn_when, pid=15)
+        path = str(link_path)
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            follow_calls.append(("is_file", follow_symlinks))
+            return False
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            follow_calls.append(("stat", follow_symlinks))
+            return link_path.stat(follow_symlinks=follow_symlinks)
+
+    class FakeScanDir:
+        def __enter__(self) -> FakeScanDir:
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            return None
+
+        def __iter__(self) -> Any:
+            yield RecordingEntry()
+
+    monkeypatch.setattr(os, "scandir", lambda _root: FakeScanDir())
+    assert scan_acp_pool_activity(since=NOW - timedelta(hours=1), until=NOW, log_dir=log_dir) == set()
+    assert ("is_file", False) in follow_calls
+
+    # Also verify stat receives follow_symlinks=False when is_file returns True.
+    follow_calls.clear()
+
+    class RegularRecordingEntry:
+        name = _log_name(turn_when, pid=16)
+        path = str(target)
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            follow_calls.append(("is_file", follow_symlinks))
+            return True
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            follow_calls.append(("stat", follow_symlinks))
+            return target.stat(follow_symlinks=follow_symlinks)
+
+    class FakeRegularScanDir:
+        def __enter__(self) -> FakeRegularScanDir:
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            return None
+
+        def __iter__(self) -> Any:
+            yield RegularRecordingEntry()
+
+    monkeypatch.setattr(os, "scandir", lambda _root: FakeRegularScanDir())
+    assert scan_acp_pool_activity(since=NOW - timedelta(hours=1), until=NOW, log_dir=log_dir) == {
+        ("antigravity", "claude_gpt")
+    }
+    assert ("is_file", False) in follow_calls
+    assert ("stat", False) in follow_calls
 
 
 def test_read_bounded_text_closes_fd_on_read_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
