@@ -789,13 +789,19 @@ def test_cli_watch_forwards_default_interval_flags_and_timeout(monkeypatch, tmp_
     assert kwargs["no_color"] is True
     assert kwargs["all_providers"] is False
     assert captured["config"]["timeouts"]["force"] == 17.0
+    assert captured["config"]["timeouts"]["default"] == 17.0
 
+    cfg.write_text("[timeouts]\ndefault = 30\n\n[collectors.cswap]\nenabled = false\n", encoding="utf-8")
     reloaded = kwargs["config_loader"]()
     assert reloaded is not captured["config"]
+    assert reloaded["collectors"]["cswap"]["enabled"] is False
     assert reloaded["timeouts"]["force"] == 17.0
+    assert reloaded["timeouts"]["default"] == 17.0
 
 
-def test_cli_watch_low_interval_warns_unless_once(monkeypatch, capsys):
+def test_cli_watch_low_interval_warns_unless_once(monkeypatch, tmp_path, capsys):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("", encoding="utf-8")
     calls: list[dict] = []
 
     def fake_run_watch(_config, **kwargs):
@@ -805,22 +811,24 @@ def test_cli_watch_low_interval_warns_unless_once(monkeypatch, capsys):
     monkeypatch.setattr("aiuse.watch.run_watch", fake_run_watch)
     monkeypatch.setattr(cli, "check_dependencies", lambda _c: [])
 
-    assert cli.main(["watch", "-i", "15s"]) == 0
+    assert cli.main(["watch", "--config", str(cfg), "-i", "15s"]) == 0
     err = capsys.readouterr().err
     assert calls[-1]["interval"] == 15.0
     assert "warning: watch interval 15s is below 30s; collectors may not keep up" in err
 
-    assert cli.main(["watch", "--once", "-i", "15s"]) == 0
+    assert cli.main(["watch", "--config", str(cfg), "--once", "-i", "15s"]) == 0
     err = capsys.readouterr().err
     assert calls[-1]["interval"] == 15.0
     assert "is below 30s" not in err
 
 
-def test_cli_watch_rejects_non_positive_timeout(monkeypatch):
+def test_cli_watch_rejects_non_positive_timeout(monkeypatch, tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("", encoding="utf-8")
     monkeypatch.setattr("aiuse.watch.run_watch", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no watch")))
     monkeypatch.setattr(cli, "run_collectors", lambda _c: (_ for _ in ()).throw(AssertionError("no collect")))
-    with pytest.raises(SystemExit):
-        cli.main(["watch", "--once", "--timeout", "0"])
+    with pytest.raises(SystemExit, match=r"--timeout / -t must be a positive number of seconds"):
+        cli.main(["watch", "--config", str(cfg), "--once", "--timeout", "0"])
 
 
 def test_collect_watch_frame_persists_when_enabled(monkeypatch):
