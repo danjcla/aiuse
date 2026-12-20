@@ -380,10 +380,10 @@ def test_is_regular_file_handles_symlink_dir_and_oserror(monkeypatch, tmp_path):
     assert creds._is_regular_file(tmp_path) is False
     assert creds._is_regular_file(tmp_path / "missing.toml") is False
 
-    def _boom(_self: Path):
+    def _boom(*_args: object, **_kwargs: object):
         raise OSError("permission denied")
 
-    monkeypatch.setattr(Path, "stat", _boom)
+    monkeypatch.setattr(Path, "lstat", _boom)
     assert creds._is_regular_file(regular) is False
 
 
@@ -664,3 +664,49 @@ def test_pty_handles_short_writes_and_select_error(monkeypatch, tmp_path):
     with pytest.raises(CredentialError, match="could not communicate with SecretSpec"):
         creds._save_with_secretspec(secret_val, manifest=manifest, timeout=5.0)
     assert sorted(closed) == [51, 62]
+
+
+@pytest.mark.parametrize("exc_factory", [lambda: TypeError("bad fspath"), lambda: ValueError("invalid fspath")])
+def test_validate_manifest_path_rejects_bad_fspath(exc_factory):
+    class _BadFspath:
+        def __fspath__(self) -> str:
+            raise exc_factory()
+
+    with pytest.raises(CredentialError, match="manifest path is invalid"):
+        creds._validate_manifest_path(_BadFspath())
+
+
+def test_validate_manifest_path_rejects_leading_ws_empty_home_and_unexpanded_tilde(monkeypatch):
+    for raw in (" ~/secretspec.toml", "\t~", " ~user/secretspec.toml"):
+        with pytest.raises(CredentialError, match="manifest path is invalid"):
+            creds._validate_manifest_path(raw)
+
+    monkeypatch.setenv("HOME", "")
+    for raw in ("~", "~/secretspec.toml"):
+        with pytest.raises(CredentialError, match="manifest path is invalid"):
+            creds._validate_manifest_path(raw)
+
+    monkeypatch.setenv("HOME", "/home/example")
+    monkeypatch.setattr(Path, "expanduser", lambda self: self)
+    for raw in ("~nonexistent/secretspec.toml", "~other"):
+        with pytest.raises(CredentialError, match="manifest path is invalid"):
+            creds._validate_manifest_path(raw)
+
+    monkeypatch.setattr(Path, "expanduser", lambda _self: Path("~still/unexpanded"))
+    with pytest.raises(CredentialError, match="manifest path is invalid"):
+        creds._validate_manifest_path("~/secretspec.toml")
+
+
+def test_cli_rejects_empty_secretspec_file_without_saving(monkeypatch, capsys):
+    monkeypatch.setattr("aiuse.credentials._chrome_cookie_header", lambda _profile: "session=tok")
+    monkeypatch.setattr("aiuse.credentials._validate_opencode_zen_cookie", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "aiuse.credentials.ensure_manifest",
+        lambda _path: (_ for _ in ()).throw(AssertionError("ensure_manifest must not be called")),
+    )
+    monkeypatch.setattr(
+        "aiuse.credentials._save_with_secretspec",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("_save_with_secretspec must not be called")),
+    )
+    assert cli.main(["credential", "refresh", "opencode-zen", "--yes", "--secretspec-file", ""]) == 1
+    assert "manifest path is invalid" in capsys.readouterr().err

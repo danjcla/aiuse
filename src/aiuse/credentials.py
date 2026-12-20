@@ -99,15 +99,27 @@ def _validate_profile(profile: object) -> str:
 def _validate_manifest_path(raw: object) -> Path:
     if isinstance(raw, (bytes, bytearray)) or not isinstance(raw, (str, os.PathLike)):
         raise CredentialError("SecretSpec manifest path is invalid")
-    fspath = os.fspath(raw)
+    try:
+        fspath = os.fspath(raw)
+    except (TypeError, ValueError) as exc:
+        raise CredentialError("SecretSpec manifest path is invalid") from exc
     if not isinstance(fspath, str) or not fspath or not fspath.strip() or "\x00" in fspath:
+        raise CredentialError("SecretSpec manifest path is invalid")
+    if fspath.lstrip().startswith("~") and not fspath.startswith("~"):
+        raise CredentialError("SecretSpec manifest path is invalid")
+    home = os.environ.get("HOME")
+    if (fspath == "~" or fspath.startswith(("~/", "~\\"))) and home is not None and not home.strip():
         raise CredentialError("SecretSpec manifest path is invalid")
     try:
         expanded = Path(fspath).expanduser()
     except RuntimeError as exc:
         raise CredentialError("SecretSpec manifest path is invalid") from exc
     expanded_str = str(expanded)
-    if expanded_str == "~" or expanded_str.startswith("~/"):
+    if (
+        expanded_str == "~"
+        or expanded_str.startswith("~/")
+        or (fspath.startswith("~") and expanded_str.startswith("~"))
+    ):
         raise CredentialError("SecretSpec manifest path is invalid")
     return expanded
 
@@ -133,7 +145,7 @@ def _extract_cookie_pair(item: object) -> tuple[str, str, str] | None:
 
 def _is_regular_file(path: Path) -> bool:
     try:
-        return not path.is_symlink() and stat.S_ISREG(path.stat().st_mode)
+        return stat.S_ISREG(path.lstat().st_mode)
     except OSError:
         return False
 
@@ -153,7 +165,7 @@ def run_credential_command(argv: list[str]) -> int:
     refresh.add_argument("--yes", action="store_true", help="replace SecretSpec without confirmation")
     refresh.add_argument(
         "--secretspec-file",
-        type=Path,
+        type=str,
         default=None,
         metavar="PATH",
         help="SecretSpec manifest to update (default: ~/.config/aiuse/secretspec.toml)",
