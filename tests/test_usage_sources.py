@@ -53,7 +53,7 @@ def test_pinned_usage_source_mapping_and_invalid_inputs():
     assert pinned_usage_source(pins, "antigravity") == "acp"
     assert pinned_usage_source(pins, "codex") is None
 
-    assert pinned_usage_source(MappingProxyType({"claude": "  bLeNd  "}), "claude") is None
+    assert pinned_usage_source(MappingProxyType({"claude": "  Blend  "}), "claude") is None
     assert pinned_usage_source(cast(Any, {123: "cswap", "claude": "codexbar"}), "claude") == "codexbar"
     assert pinned_usage_source(cast(Any, ["claude"]), "claude") is None
     assert pinned_usage_source(None, "claude") is None
