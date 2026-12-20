@@ -80,9 +80,7 @@ def compute_pace(
     duration_minutes = win_mins or nominal_window_minutes(kind)
     confidence = "measured" if win_mins else ("inferred" if duration_minutes else "low")
 
-    resets_utc = _try_as_utc(window.resets_at)
-    now_utc = _try_as_utc(now)
-    if not window.resets_at or not duration_minutes or resets_utc is None or now_utc is None:
+    def _unclocked() -> PaceProfile:
         return PaceProfile(
             elapsed_fraction=None,
             used_fraction=used_fraction,
@@ -94,21 +92,17 @@ def compute_pace(
             confidence="low",
         )
 
+    resets_utc = _try_as_utc(window.resets_at)
+    now_utc = _try_as_utc(now)
+    if not window.resets_at or not duration_minutes or resets_utc is None or now_utc is None:
+        return _unclocked()
+
     try:
         d_days = duration_minutes / 1440.0
     except OverflowError:
         d_days = float("inf")
     if not math.isfinite(d_days) or d_days <= 0.0:
-        return PaceProfile(
-            elapsed_fraction=None,
-            used_fraction=used_fraction,
-            pace_ratio=None,
-            projected_used_fraction=None,
-            projected_waste_fraction=None,
-            projected_waste_usd=None,
-            projected_exhaust_at=None,
-            confidence="low",
-        )
+        return _unclocked()
 
     t_left_days = max(0.0, (resets_utc - now_utc).total_seconds() / 86400.0)
     elapsed = _zero_norm(min(1.0, max(0.0, 1.0 - t_left_days / d_days)))
@@ -119,7 +113,12 @@ def compute_pace(
 
     elapsed_floor = max(elapsed, eff_e_min)
     denom = elapsed_floor * d_days
-    r_now = used_fraction / denom if denom > 0.0 and math.isfinite(denom) else 0.0  # fraction/day
+    if elapsed_floor <= 0.0 or not math.isfinite(elapsed_floor) or denom <= 0.0 or not math.isfinite(denom):
+        return _unclocked()
+    r_now = used_fraction / denom  # fraction/day
+    pace_ratio = _zero_norm(used_fraction / elapsed_floor)
+    if not math.isfinite(r_now) or not math.isfinite(pace_ratio):
+        return _unclocked()
     learned_rate = _finite_float(learned_rate_per_day)
     sample_count = _positive_int(learned_sample_count)
     prior_cap = max(6.0, 2.0 * d_days) if duration_minutes >= 1440 else 6.0
@@ -134,8 +133,13 @@ def compute_pace(
         r_hat = r_now
         blended_n = 0
 
-    projected_used = _zero_norm(min(1.0, used_fraction + r_hat * t_left_days))
+    projected_used_raw = used_fraction + r_hat * t_left_days
+    if not math.isfinite(r_hat) or not math.isfinite(projected_used_raw):
+        return _unclocked()
+    projected_used = _zero_norm(min(1.0, projected_used_raw))
     waste = _zero_norm(1.0 - projected_used)
+    if not math.isfinite(projected_used) or not math.isfinite(waste):
+        return _unclocked()
     exhaust_at: datetime | None = None
     if math.isfinite(r_hat) and r_hat > 1e-9 and used_fraction > 0.0:
         days_to_exhaust = (1.0 - used_fraction) / r_hat
@@ -145,7 +149,6 @@ def compute_pace(
             except OverflowError:
                 exhaust_at = None
 
-    pace_ratio = _zero_norm(used_fraction / elapsed_floor)
     return PaceProfile(
         elapsed_fraction=elapsed,
         used_fraction=used_fraction,
@@ -275,6 +278,10 @@ def classify_pace(
     exhaust_utc = _try_as_utc(pace.projected_exhaust_at)
     resets_utc = _try_as_utc(resets_at)
 
+    if (pace.projected_exhaust_at is not None and exhaust_utc is None) or (
+        resets_at is not None and resets_utc is None
+    ):
+        return "unknown"
     if waste is None and exhaust_utc is None:
         return "unknown"
     # Too early in the window (no learned rate) → do not trust burn/conserve yet.
@@ -490,9 +497,9 @@ def collapse_gemini_family(family: str | None, reported_families: Iterable[str] 
     if not fam.startswith("gemini_") or reported_families is None:
         return family
     reported_obj: object = reported_families
-    if isinstance(reported_obj, (str, bytes, bytearray)):
+    if isinstance(reported_obj, (str, bytes, bytearray)) or not isinstance(reported_obj, Iterable):
         return "gemini"
-    items: Iterable[object] = reported_families
+    items: Iterable[object] = reported_obj
     reported = {item for item in items if isinstance(item, str)}
     return family if family in reported else "gemini"
 

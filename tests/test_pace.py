@@ -380,6 +380,51 @@ def test_compute_pace_invalid_e_min_and_learned_inputs():
     assert p_huge.projected_used_fraction is not None
 
 
+def test_compute_pace_tiny_e_min_and_projection_overflow_return_unclocked():
+    now = _now()
+    window_5h = QuotaWindow(
+        label="5h",
+        remaining_percent=50.0,
+        resets_at=now + timedelta(hours=5),
+        window_minutes=300,
+    )
+    for tiny_e_min in (1e-309, 1e-308, 1e-323):
+        p = compute_pace(window_5h, now=now, e_min=tiny_e_min)
+        assert p is not None
+        assert p.confidence == "low"
+        assert p.elapsed_fraction is None
+        assert p.pace_ratio is None
+        assert p.projected_used_fraction is None
+        assert p.projected_waste_fraction is None
+
+        p_zero_learned = compute_pace(
+            window_5h,
+            now=now,
+            e_min=tiny_e_min,
+            learned_rate_per_day=0.0,
+            learned_sample_count=5,
+        )
+        assert p_zero_learned is not None
+        assert p_zero_learned.confidence == "low"
+        assert p_zero_learned.pace_ratio is None
+        assert p_zero_learned.projected_used_fraction is None
+        assert p_zero_learned.projected_waste_fraction is None
+
+    # Huge finite learned_rate_per_day overflowing r_hat * t_left_days also fails safe.
+    window_week = QuotaWindow(
+        label="Weekly",
+        remaining_percent=50.0,
+        resets_at=now + timedelta(days=7),
+        window_minutes=10080,
+    )
+    p_rate_overflow = compute_pace(window_week, now=now, learned_rate_per_day=1e308, learned_sample_count=10)
+    assert p_rate_overflow is not None
+    assert p_rate_overflow.confidence == "low"
+    assert p_rate_overflow.pace_ratio is None
+    assert p_rate_overflow.projected_used_fraction is None
+    assert p_rate_overflow.projected_waste_fraction is None
+
+
 def test_compute_pace_and_window_pace_invalid_window_minutes_and_remaining(monkeypatch: pytest.MonkeyPatch):
     from typing import Any
 
@@ -562,6 +607,39 @@ def test_classify_pace_mixed_tz_overflow_and_nan_thresholds():
         )
         == "unknown"
     )
+    # Unconvertible resets_at or projected_exhaust_at must return "unknown", not downgrade to "on_pace".
+    assert (
+        classify_pace(
+            pace,
+            resets_at=datetime(2026, 7, 25, 12, 0, 0, tzinfo=_OverflowTZ()),
+            waste_alert_fraction=0.30,
+            min_elapsed_fraction=0.15,
+            conserve_min_lead_hours=12.0,
+            has_learned_rate=False,
+        )
+        == "unknown"
+    )
+    bad_exhaust_low_waste = PaceProfile(
+        elapsed_fraction=0.5,
+        used_fraction=0.8,
+        pace_ratio=1.6,
+        projected_used_fraction=1.0,
+        projected_waste_fraction=0.0,
+        projected_waste_usd=None,
+        projected_exhaust_at=datetime(2026, 7, 21, 12, 0, 0, tzinfo=_OverflowTZ()),
+        confidence="measured",
+    )
+    assert (
+        classify_pace(
+            bad_exhaust_low_waste,
+            resets_at=aware_reset,
+            waste_alert_fraction=0.30,
+            min_elapsed_fraction=0.15,
+            conserve_min_lead_hours=12.0,
+            has_learned_rate=False,
+        )
+        == "unknown"
+    )
 
 
 def test_governing_partition_ignores_nan_remaining_and_bool_window_minutes():
@@ -588,6 +666,9 @@ def test_collapse_gemini_family_bare_str_and_unhashable():
     assert collapse_gemini_family("gemini_argon", "gemini_argon") == "gemini"
     bare_bytes: Any = b"gemini_argon"
     assert collapse_gemini_family("gemini_argon", bare_bytes) == "gemini"
+    non_iterable: Any = 123
+    assert collapse_gemini_family("gemini_argon", non_iterable) == "gemini"
+    assert collapse_gemini_family("gemini_argon", None) == "gemini_argon"
     unhashable_only: Any = [{"pool": "gemini_argon"}]
     assert collapse_gemini_family("gemini_argon", unhashable_only) == "gemini"
     unhashable_mixed: Any = [{"pool": "x"}, "gemini_argon"]
