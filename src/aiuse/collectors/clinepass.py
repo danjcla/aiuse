@@ -195,10 +195,11 @@ def _collect_account(spec: ClinePassAccount, env: Mapping[str, str], timeout: fl
 
 def _fetch_windows(api_key: str, timeout: float) -> list[QuotaWindow]:
     """Quota windows for one key. Errors name the failure, never the key."""
+    http_timeout = _safe_timeout(timeout, default=_HTTP_TIMEOUT, max_timeout=_MAX_TIMEOUT)
     try:
         response = requests.get(
             _API_URL,
-            timeout=_safe_timeout(timeout, default=_HTTP_TIMEOUT, max_timeout=_MAX_TIMEOUT),
+            timeout=http_timeout,
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Accept": "application/json",
