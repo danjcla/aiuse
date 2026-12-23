@@ -12,6 +12,8 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+## [5.11.5] - 2026-12-23
+
 ### Added
 
 - Complain when CodexBar.app is installed but not running: a Mac with the app
@@ -33,6 +35,14 @@ Releases before 3.9.0 are in the
   `usageKnown: false` windows is treated the same, and counts as "no usable
   data" for the collection backoff
   ([#194](https://github.com/frdminc/aiuse/pull/194)).
+- Name ClinePass keys whose user has no plan ("no active plan") and, when two
+  configured labels resolve to the same Cline user, name the other label; an
+  expired `aws` login / SSO session on Bedrock now names the login command
+  instead of `exit 255` ([#174](https://github.com/frdminc/aiuse/pull/174)).
+- Handle an Anthropic monthly spend limit in the agent-refusal notes and let
+  earlier note resets clear them ([#191](https://github.com/frdminc/aiuse/pull/191)).
+- `just release` uses the `dev` extra for pytest and restores the version bump
+  when the release fails ([#115](https://github.com/frdminc/aiuse/pull/115)).
 - Stop reading CodexBar's rolling "Last 30 days" OpenAI organization spend as
   billing-month spend: with `[plans.pi] monthly_spend_limit` set, a row such as
   `$200.14` against a `$200` cap showed `100u/0l` and `↓$0.00 cap left` right
@@ -1106,6 +1116,7 @@ monthly_spend_limit = 100`). Anchors the spend meter in the `MONTH` column
 - Stale-window hygiene: reset-passed cached windows are dropped, old cswap
   hydration expires, and `watch` survives a `brew upgrade`.
 
+[5.11.5]: https://github.com/frdminc/aiuse/compare/v5.11.4...v5.11.5
 [5.11.4]: https://github.com/frdminc/aiuse/compare/v5.11.3...v5.11.4
 [5.11.3]: https://github.com/frdminc/aiuse/compare/v5.11.2...v5.11.3
 [5.11.2]: https://github.com/frdminc/aiuse/compare/v5.11.1...v5.11.2
