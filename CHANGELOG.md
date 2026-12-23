@@ -14,7 +14,7 @@ Releases before 3.9.0 are in the
 
 ### Fixed
 
-- `aiuse watch --all` no longer re-collects the moment each collect finishes. The
+- `aiuse watch --all-providers` (operator-only; `--all` is an abbreviation) no longer re-collects the moment each collect finishes. The
   config-change check now compares the all-providers frame config on both sides,
   so an unchanged config waits out the interval
   ([#195](https://github.com/frdminc/aiuse/pull/195)).
