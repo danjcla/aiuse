@@ -79,11 +79,54 @@ an organizational budget cap is declared. Declare `monthly_spend_limit` under
 monthly_spend_limit = 100
 ```
 
-This anchors the cost meter against a monthly budget ceiling, displaying in the
-`MONTH` matrix column with accurate percentage and pace instead of staying `n/a`.
+This anchors a cost meter whose period is a calendar or billing month against a
+monthly budget ceiling, displaying in the `MONTH` matrix column with percentage
+and pace. It does **not** apply to CodexBar's rolling "Last 30 days" meter (the only
+spend source for `pi` today): that row stays spend-only with unknown headroom, so a
+truly spent-out account shows no exhaustion signal (see the next section).
 When both a monthly spend limit and a verified credit grant are present, the spend
 limit tracks the monthly budget in the `MONTH` column, while the credit grant tracks
 remaining cash liquidity in the `OTHER` column.
+
+### Rolling 30-day spend is not billing-month spend
+
+CodexBar's `openai` cost meter reports a **rolling** window (`period: "Last 30
+days"`, the plan text of the row). That figure includes spend from before the
+current grant or billing month began, so aiuse does not divide it by
+`monthly_spend_limit`. On 2026-12-22 a $200.14 trailing figure against a $200 cap
+(the ChatGPT Pro API grant size, renewed days earlier) read as `100u/0l` and
+`↓$0.00 cap left` while $100+ remained.
+
+When the period names a trailing window (`Last N days`, `Past N weeks`,
+`N-day`, `rolling`), the row stays spend-only: `↑ $200.14 last 30d`, no percent,
+no `MONTH` clock, no `cap left`, and a note saying the cap was not applied. In
+`--json` and `--available` the pool has no window, so headroom is unknown (null
+`binding_window`, no routable pool entry), never `0%` or exhausted. A cap that an
+older snapshot already stamped onto such a row is removed when the snapshot is
+re-read. `monthly_spend_limit` still applies unchanged when the period is a
+calendar or billing month, or names no period.
+
+To track real remaining dollars, record the console figures instead of a cap:
+
+```sh
+aiuse set-credits pi --remaining 140 --total 200 --granted 2026-12-16 --expires 2027-01-16
+```
+
+`--expires` is the lapse date of that grant (omit it for a non-expiring balance).
+A recorded grant is shown as `↓ $140.00/$200.00 plan`; the trailing spend stays
+informational.
+
+### The `api-balance` row is the Codex login's credit count
+
+The matrix `api-balance` row is CodexBar's `codex` credit count for the ChatGPT
+login, not the OpenAI Platform wallet that the organization cost meter spends
+from. A **zero** there therefore proves nothing about API funds (a Pro API grant
+can sit beside it), and no collector or `set-credits` path verifies that wallet
+for `codex`. A zero is rendered `credits unverified (Codex login shows 0)`, the
+row sits in the `n/a` band instead of `empty`, and the pairing tag reads
+`maybe same funds as api-spend`. A positive count is shown as reported, with the
+plain `same funds` tag. The JSON `credits_remaining` and the window's routing
+state for the Codex login are unchanged.
 
 The reader follows all pages and rejects malformed/non-USD costs, negative
 adjustments needing reconciliation, repeated buckets/cursors, empty reports,
