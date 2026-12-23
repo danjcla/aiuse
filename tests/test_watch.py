@@ -1,3 +1,4 @@
+import copy
 import os
 from datetime import timedelta
 from io import StringIO
@@ -1224,6 +1225,87 @@ def test_u_key_collects_immediately_bypassing_the_disk_snapshot(monkeypatch):
     assert len(starts) == 2
     assert starts[0]["max_age"] is None  # scheduled refresh may reuse the disk snapshot
     assert starts[1]["max_age"] == 0.0  # `u` must not show the same cached frame again
+
+
+_GATED_CONFIG = {
+    "disabled_services": {"grok": "burst limit"},
+    "collectors": {"grok_billing": {"enabled": False}, "codexbar": {"providers": "codex"}},
+}
+
+
+def _run_refresh_loop(monkeypatch, *, all_providers, edit=None, iterations=40):
+    """Drive the watch loop on a fake clock well inside one 600s interval.
+
+    ``edit(config)`` returns the config the loader serves from the loop's 10th
+    iteration on (a config.toml edit); with ``None`` the config never changes.
+    Returns the regular worker's recorded starts.
+    """
+    fakes = _LoopFakes(monkeypatch)
+    monkeypatch.setattr("aiuse.watch._CONFIG_RELOAD_SECONDS", 0)
+    clock = {"t": 1000.0}
+    served = {"cfg": copy.deepcopy(_GATED_CONFIG)}
+
+    class Reader:
+        def __init__(self):
+            self.reads = 0
+
+        def read(self):
+            self.reads += 1
+            if edit is not None and self.reads == 10:
+                served["cfg"] = edit(copy.deepcopy(_GATED_CONFIG))
+            return None if self.reads <= iterations else "q"
+
+    def sleep(seconds):
+        clock["t"] += seconds
+
+    code = run_watch(
+        copy.deepcopy(_GATED_CONFIG),
+        interval=600,
+        all_providers=all_providers,
+        no_color=True,
+        stdout=StringIO(),
+        key_reader=Reader(),
+        now=lambda: clock["t"],
+        sleep=sleep,
+        require_tty=False,
+        config_loader=lambda: copy.deepcopy(served["cfg"]),
+    )
+    assert code == 0
+    assert clock["t"] - 1000.0 < 600  # the whole run stayed inside one interval
+    return fakes.regular.starts
+
+
+@pytest.mark.parametrize("all_providers", [False, True])
+def test_unchanged_config_collects_once_per_interval(monkeypatch, all_providers):
+    """Regression: ``watch --all`` re-collected after every finished collect.
+
+    The post-collect check compared the raw config's fingerprint with the one
+    taken from the all-providers frame config, so any config with disabled
+    services always differed and re-armed the next collect at once.
+    """
+    starts = _run_refresh_loop(monkeypatch, all_providers=all_providers)
+    assert len(starts) == 1
+
+
+@pytest.mark.parametrize("all_providers", [False, True])
+def test_config_edit_still_recollects_early(monkeypatch, all_providers):
+    def edit(config):
+        config["usage_sources"] = {"claude": "cswap"}
+        return config
+
+    starts = _run_refresh_loop(monkeypatch, all_providers=all_providers, edit=edit)
+    assert len(starts) == 2
+
+
+def test_disable_edit_recollects_early_in_normal_mode_only(monkeypatch):
+    """A disable-list edit changes the normal frame but not the all-providers one."""
+
+    def edit(config):
+        config["disabled_services"] = {"grok": "burst limit", "hermes": "off"}
+        return config
+
+    assert len(_run_refresh_loop(monkeypatch, all_providers=False, edit=edit)) == 2
+    assert len(_run_refresh_loop(monkeypatch, all_providers=True, edit=edit)) == 1
 
 
 def test_a_key_runs_a_screen_only_all_providers_sweep(monkeypatch):

@@ -805,9 +805,11 @@ def run_watch(
         loaded["error"] = None
         return fresh
 
+    def frame_for(cfg: dict[str, Any]) -> dict[str, Any]:
+        return all_providers_config(cfg) if all_providers else cfg
+
     def frame_config() -> dict[str, Any]:
-        current = live_config()
-        return all_providers_config(current) if all_providers else current
+        return frame_for(live_config())
 
     def default_collect() -> tuple[Snapshot, list[UseOrLoseAlert]]:
         if all_providers:
@@ -1119,7 +1121,10 @@ def run_watch(
                 if not runtime.collecting:
                     current = live_config()
                     if config_loader is not None:
-                        fresh_fp = collection_policy_fingerprint(current)
+                        # Same transform as ``start_worker`` fingerprinted: the raw
+                        # config of an all-providers board never matches its frame
+                        # config, which re-armed a collect after every collect.
+                        fresh_fp = collection_policy_fingerprint(frame_for(current))
                         if collected_policy["fingerprint"] is not None and fresh_fp != collected_policy["fingerprint"]:
                             runtime.next_due = runtime.now()
                     if runtime.now() < runtime.next_due:
