@@ -14,6 +14,9 @@ Releases before 3.9.0 are in the
 
 ### Fixed
 
+- Antigravity windows read through Paseo ("Claude and GPT", "Gemini 4 Argon")
+  get their `claude_gpt` / `gemini_argon` pool family again, instead of
+  `default` or the shared `gemini` pool.
 - Copilot no longer disappears from the report when the calling shell forces
   color (`CLICOLOR_FORCE=1`, common in agent shells). Collector commands now run
   without the color-forcing variables, and color codes are stripped before JSON
