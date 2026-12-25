@@ -12,6 +12,8 @@ Releases before 3.9.0 are in the
 
 ## [Unreleased]
 
+## [5.11.6] - 2026-12-25
+
 ### Added
 
 - `--available --json` carries `collector_errors`, so a pool whose collector
@@ -1131,6 +1133,7 @@ monthly_spend_limit = 100`). Anchors the spend meter in the `MONTH` column
 - Stale-window hygiene: reset-passed cached windows are dropped, old cswap
   hydration expires, and `watch` survives a `brew upgrade`.
 
+[5.11.6]: https://github.com/frdminc/aiuse/compare/v5.11.5...v5.11.6
 [5.11.5]: https://github.com/frdminc/aiuse/compare/v5.11.4...v5.11.5
 [5.11.4]: https://github.com/frdminc/aiuse/compare/v5.11.3...v5.11.4
 [5.11.3]: https://github.com/frdminc/aiuse/compare/v5.11.2...v5.11.3
