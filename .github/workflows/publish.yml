@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   publish:
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/aiuse
@@ -42,7 +42,7 @@ jobs:
     # Attach the reproducible aiuse_<version>_all.deb to the GitHub release.
     # Built from the same tree as the PyPI wheel; see docs/packaging.md.
     if: github.event_name == 'release'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
