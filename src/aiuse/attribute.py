@@ -231,7 +231,7 @@ def build_report(
     # tokscale: differences between consecutive ledger samples that end in range.
     samples = ledger.load_json_range(ledger.ledger_dir(), load_from, until)
     tok_deltas: list[tuple[datetime, list[dict[str, Any]]]] = []
-    for prev, cur in zip(samples, samples[1:]):
+    for prev, cur in zip(samples, samples[1:], strict=False):
         end = _time(cur, "captured_at")
         if end is None or end <= since:
             continue

@@ -3,11 +3,12 @@
 # ID: 138fd403232d2ddd5efb44317e38bf03
 
 # start templated
-INSTALL_PYTHON=/Users/djbclark/src/aiuse/.venv/bin/python
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$HERE/../.." && pwd))"
+INSTALL_PYTHON="$REPO_ROOT/.venv/bin/python"
 ARGS=(hook-impl --config=.pre-commit-config.yaml --hook-type=pre-commit)
 # end templated
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
 ARGS+=(--hook-dir "$HERE" -- "$@")
 
 # --- BEGIN BEADS INTEGRATION v1.1.2 ---

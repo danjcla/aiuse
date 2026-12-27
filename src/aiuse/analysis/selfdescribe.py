@@ -2334,7 +2334,7 @@ def unavailable_pools(
     """
     details: list[dict[str, Any]] = []
     entries = pool_entries(snap, now=now, details=details)
-    detail_by_entry = {id(e): d for e, d in zip(entries, details) if not e.get("usable_now")}
+    detail_by_entry = {id(e): d for e, d in zip(entries, details, strict=True) if not e.get("usable_now")}
     candidates = [e for e in entries if id(e) in detail_by_entry]
     candidates = filter_ceiling_pools(candidates, show_total_rows=show_total_rows)
     if wanted is not None:
