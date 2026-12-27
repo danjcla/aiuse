@@ -1446,7 +1446,7 @@ def _clock_column_widths(rows: list[_MatrixRow], layout: _MatrixLayout) -> tuple
             elif mark_width:
                 # No span, but the mark still needs its column after the pair.
                 w_spans[idx] = max(w_spans[idx], mark_width)
-    for idx, (_key, label) in enumerate(CLOCK_COLUMNS):
+    for _key, label in CLOCK_COLUMNS:
         w_pct = max(w_pct, len(label))
     if layout.show_pace:
         for idx, (key, _label) in enumerate(CLOCK_COLUMNS):
