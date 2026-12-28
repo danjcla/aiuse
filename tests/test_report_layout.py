@@ -601,7 +601,6 @@ def test_multiple_codex_logins_stay_separate_from_platform_spend():
     assert next(row for row in rows if row.scope == "api-spend").account == "—"
 
 
-
 def test_sipb_liveness_is_not_a_quota_measurement():
     now = utcnow()
     row = AccountUsage(source="sipb", provider="sipb", raw={"status": {"up": True, "latency_s": 0.1}})
@@ -617,12 +616,19 @@ def test_cli_displays_five_quota_sources_without_inventing_funding(monkeypatch, 
     from aiuse.models import BillingKind
 
     snapshot = _funding_snapshot()
-    snapshot.accounts.extend([
-        AccountUsage(source="codexbar", provider="omp", account="Example Org", billing_kind=BillingKind.PAYG_API),
-        AccountUsage(source="rfab", provider="rfab", balance_usd=12.34,
-                     billing_kind=BillingKind.PREPAID_BALANCE, requires_operator_approval=True),
-        AccountUsage(source="sipb", provider="sipb", raw={"status": {"up": True, "latency_s": 0.1}}),
-    ])
+    snapshot.accounts.extend(
+        [
+            AccountUsage(source="codexbar", provider="omp", account="Example Org", billing_kind=BillingKind.PAYG_API),
+            AccountUsage(
+                source="rfab",
+                provider="rfab",
+                balance_usd=12.34,
+                billing_kind=BillingKind.PREPAID_BALANCE,
+                requires_operator_approval=True,
+            ),
+            AccountUsage(source="sipb", provider="sipb", raw={"status": {"up": True, "latency_s": 0.1}}),
+        ]
+    )
     monkeypatch.setattr(cli, "check_dependencies", lambda _cfg: [])
     monkeypatch.setattr(cli, "should_persist_snapshots", lambda _cfg: False)
     monkeypatch.setattr(cli, "run_collectors", lambda _cfg: snapshot)
