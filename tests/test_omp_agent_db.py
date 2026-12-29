@@ -171,7 +171,8 @@ def test_openai_models_yml_route_is_usable_without_agent_db(tmp_path):
     assert row.raw == {"models_yml": str(models), "openai_api_key_configured": True}
     pool = _pool(row)
     assert pool["pool_family"] == "openai_api"
-    assert pool["models_hint"] == "omp TUI - OpenAI API key (platform credits): openai/gpt-* models"
+    assert pool["cli_binary"] == "omp"
+    assert pool["models_hint"] == "OpenAI API key in legacy oh-my-pi records (platform credits): openai/gpt-* models"
     assert pool["usable_now"] is True
     assert pool["headroom_percent"] is None
     assert pool["api_key_pool"]["provider"] == "openai"

@@ -15,6 +15,7 @@ from aiuse.credits_override import (
     apply_credit_overrides_to_snapshot,
     load_overrides,
     overrides_path,
+    readings_file,
     run_set_credits,
     save_override,
 )
@@ -866,3 +867,89 @@ def test_cli_partial_providers_writes_to_samples_not_latest(monkeypatch):
     assert json.loads(latest.read_text(encoding="utf-8")) == {"marker": "full"}
     samples = list(history.partial_sample_dir().glob("*.json"))
     assert samples
+
+
+@pytest.mark.parametrize(("provider", "alias"), [("omp", "claude-api"), ("pi", "openai-api")])
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("case", ["stale", "expired", "future", "older", "newer", "tie"])
+def test_credit_aliases_select_freshest_valid_balance(provider, alias, admin, reverse, case):
+    path = readings_file() if admin else overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    observed = {
+        "stale": NOW - timedelta(hours=25 if admin else 169),
+        "expired": NOW,
+        "future": NOW + timedelta(hours=1),
+        "older": NOW - timedelta(hours=2),
+        "newer": NOW,
+        "tie": NOW - timedelta(hours=1),
+    }[case]
+    legacy = {**_override(observed)["omp"], "remaining_usd": 50}
+    if case == "expired":
+        legacy["expires_at"] = NOW.isoformat()
+    alternate = _override(NOW - timedelta(hours=1))["omp"]
+    pairs = [(provider, legacy), (alias, alternate)]
+    if reverse:
+        pairs.reverse()
+    path.write_text(json.dumps(dict(pairs)))
+
+    result = load_overrides(now=NOW)
+    assert set(result) == {provider}
+    assert result[provider]["remaining_usd"] == (50 if case in {"tie", "newer"} else 95.57)
+    assert bool(result[provider].get("has_admin_reading")) == admin
+
+
+def test_pi_aliases_reject_superseded_anchor_before_selecting_newest_reading():
+    path = overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = _override(NOW - timedelta(hours=4))["omp"]
+    current = _override(NOW - timedelta(hours=2))["omp"]
+    path.write_text(json.dumps({"pi": old, "openai-api": current}))
+    valid = {**_override()["omp"], "anchor_observed_at": current["observed_at"], "remaining_usd": 70}
+    stale = {**_override(NOW)["omp"], "anchor_observed_at": old["observed_at"], "remaining_usd": 90}
+    readings_file().write_text(json.dumps({"pi": stale, "openai-api": valid}))
+    assert load_overrides(now=NOW)["pi"]["remaining_usd"] == 70
+
+
+def test_saving_another_pool_keeps_valid_alias_and_writes_legacy_keys(monkeypatch):
+    monkeypatch.setattr("aiuse.credits_override.utcnow", lambda: NOW)
+    path = overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    future = _override(NOW + timedelta(hours=1))["omp"]
+    path.write_text(json.dumps({"omp": future, "claude-api": _override()["omp"]}))
+    save_override("pi", remaining=50, total=100, expires=EXPIRY, note=None, now=NOW)
+    assert set(json.loads(path.read_text())) == {"omp", "pi"}
+    assert load_overrides(now=NOW)["omp"]["observed_at"] == _override()["omp"]["observed_at"]
+
+
+def test_credit_aliases_use_legacy_keys_for_state_and_accept_config(tmp_path, monkeypatch):
+    from aiuse.analysis import history
+    from aiuse.config import credit_grant_from_config, credit_organization_name, pi_anthropic_organization_name
+
+    monkeypatch.setattr(history, "snapshot_dir", lambda: tmp_path / "snapshots")
+    path = overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = _override()["omp"]
+    path.write_text(json.dumps({"claude-api": entry, "openai-api": entry}))
+    assert set(load_overrides(now=NOW)) == {"omp", "pi"}
+
+    config = {
+        "credits": {
+            "claude-api": {"grant_total_usd": 200, "granted_at": "2026-10-19", "organization": "Claude alias"},
+            "openai-api": {
+                "grant_total_usd": 50,
+                "granted_at": "2026-10-19",
+                "anthropic_organization": "Pi route",
+            },
+        },
+    }
+    claude_grant = credit_grant_from_config(config, "omp")
+    openai_grant = credit_grant_from_config(config, "openai-api")
+    assert claude_grant is not None and claude_grant[0] == 200
+    assert openai_grant is not None and openai_grant[0] == 50
+    assert credit_organization_name(config) == "Claude alias"
+    assert pi_anthropic_organization_name(config) == "Pi route"
+
+    config["credits"]["omp"] = {"organization": "Legacy Claude"}
+    assert credit_organization_name(config, "claude-api") == "Legacy Claude"
+    assert credit_grant_from_config(config, "omp") is None
