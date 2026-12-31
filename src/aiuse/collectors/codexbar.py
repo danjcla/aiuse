@@ -53,6 +53,11 @@ def _codexbar_query_skipped(query_name: str | None, skip_providers: frozenset[st
     """True when ``skip_providers`` disables this CodexBar query (including omp→claudeplatform)."""
     if query_name is None:
         return False
+    # CodexBar's ``gemini`` query reads the Gemini app web quota (canonical
+    # ``gemini-app``), not Antigravity — keep its skip flag independent of
+    # ``canonical_provider("gemini") == "antigravity"``.
+    if query_name.strip().lower() == "gemini":
+        return "gemini-app" in skip_providers
     canon = canonical_provider(query_name)
     if canon in skip_providers:
         return True
@@ -74,6 +79,7 @@ PREPAID_HINTS = {
     "venice",
     # A monthly grant that expires instead of resetting: no recurring clock.
     "googledeveloper",
+    "xai",
 }
 
 # Providers whose subscription windows are rolling clocks that start on first
@@ -83,7 +89,7 @@ PREPAID_HINTS = {
 # here keeps an all-unused account classified as `SUBSCRIPTION_WINDOW` (not
 # `UNKNOWN`) and tags their windows `rolling=True` so the board renders
 # `0u/100l/7d↻` instead of bare `0u/100l`.
-SUBSCRIPTION_WINDOW_PROVIDERS = {"antigravity", "clinepass", "codex"}
+SUBSCRIPTION_WINDOW_PROVIDERS = {"antigravity", "clinepass", "codex", "gemini-app", "googleaiultra"}
 
 # CodexBar itself queries providers serially within a single invocation, so a
 # bundled "enabled providers" call costs the sum of every provider's latency.
@@ -203,15 +209,19 @@ def _row_window_kind(rid: str, title: str) -> str | None:
     return None
 
 
-def _row_slot_candidates(provider: str, title: str, slots: tuple[Any, ...]) -> list[dict[str, Any]]:
+def _row_slot_candidates(provider: str, title: str, slots: tuple[Any, ...], rid: str = "") -> list[dict[str, Any]]:
     """The slot blocks a ``usageRows`` entry may borrow its clock from.
 
     A provider whose slots are named pools (``_SLOT_POOL_PREFIXES``) lends a
-    row only its own pool's slot: "Claude/GPT weekly" never takes the Gemini
-    slot's reset just because both pools happen to sit at the same percent.
+    row only its own pool's slot: "Claude/GPT weekly" (or CodexBar 0.88.3's
+    "Claude weekly" / ``-3p-`` id) never takes the Gemini slot's reset just
+    because both pools happen to sit at the same percent.
     """
     pools = _SLOT_POOL_PREFIXES.get(provider)
     if pools:
+        if provider == "antigravity" and (title.startswith("claude") or "-3p-" in rid.casefold()):
+            block = slots[1] if len(slots) > 1 else None
+            return [block] if isinstance(block, dict) else []
         for index, prefix in enumerate(pools):
             if title.startswith(prefix.lower()):
                 block = slots[index] if index < len(slots) else None
@@ -276,7 +286,7 @@ def _parse_widget_snapshot_entry(entry: dict[str, Any], *, age_seconds: float) -
             w_dict = {"usedPercent": used}
             rtitle = str(r.get("title") or "").lower()
             kind = _row_window_kind(rid, rtitle)
-            for cand in _row_slot_candidates(provider, rtitle, (primary, secondary, tertiary)):
+            for cand in _row_slot_candidates(provider, rtitle, (primary, secondary, tertiary), rid=rid):
                 if cand.get("usedPercent") is None or abs(float(cand["usedPercent"]) - used) >= 0.05:
                     continue
                 cand_kind = _block_window_kind(cand)
@@ -303,10 +313,29 @@ def _parse_widget_snapshot_entry(entry: dict[str, Any], *, age_seconds: float) -
         "providerCost": entry.get("providerCost"),
     }
     details = entry.get("details")
-    if provider in ("claudeplatform", "claude-platform") and isinstance(details, list):
+    if provider in ("claudeplatform", "claude-platform", "xai") and isinstance(details, list):
         usage["details"] = [
             section for section in details if isinstance(section, dict) and isinstance(section.get("rows"), list)
         ]
+    if provider == "xai" and isinstance(entry.get("tokenUsage"), dict):
+        usage["tokenUsage"] = entry["tokenUsage"]
+    if provider == "openai" and entry.get("providerCost") is None and isinstance(entry.get("tokenUsage"), dict):
+        token_usage = entry["tokenUsage"]
+        raw_30d = token_usage.get("last30DaysCostUSD")
+        parsed_30d = _f(raw_30d) if not isinstance(raw_30d, bool) else None
+        if (
+            token_usage.get("currencyCode") == "USD"
+            and parsed_30d is not None
+            and math.isfinite(parsed_30d)
+            and parsed_30d >= 0
+        ):
+            usage["providerCost"] = {
+                "used": parsed_30d,
+                "limit": 0,
+                "currencyCode": "USD",
+                "period": "Last 30 days",
+                "updatedAt": token_usage.get("updatedAt") or entry.get("updatedAt"),
+            }
     row = {
         "provider": entry.get("provider"),
         "source": "widget-snapshot",
@@ -353,10 +382,14 @@ def _read_widget_snapshot(
     if not isinstance(entries, list):
         return None
 
+    def _widget_provider_key(raw_name: Any) -> str:
+        low = str(raw_name or "").strip().lower()
+        return "gemini-app" if low == "gemini" else canonical_provider(low)
+
     if provider_list != [None]:
-        needed_providers = {canonical_provider(p) for p in provider_list if p}
+        needed_providers = {_widget_provider_key(p) for p in provider_list if p}
         available_providers = {
-            canonical_provider(e.get("provider")) for e in entries if isinstance(e, dict) and e.get("provider")
+            _widget_provider_key(e.get("provider")) for e in entries if isinstance(e, dict) and e.get("provider")
         }
         if not needed_providers.issubset(available_providers):
             return None
@@ -365,10 +398,12 @@ def _read_widget_snapshot(
     for entry in entries:
         if not isinstance(entry, dict) or not entry.get("provider"):
             continue
-        p = canonical_provider(entry.get("provider"))
-        if skip_providers and _codexbar_query_skipped(p, skip_providers):
+        raw_p = str(entry.get("provider")).strip().lower()
+        if raw_p == "pi" and not isinstance(entry.get("providerCost"), dict):
             continue
-        if provider_list != [None] and p not in {canonical_provider(x) for x in provider_list if x}:
+        if skip_providers and _codexbar_query_skipped(raw_p, skip_providers):
+            continue
+        if provider_list != [None] and _widget_provider_key(raw_p) not in needed_providers:
             continue
         accounts.extend(_parse_widget_snapshot_entry(entry, age_seconds=age))
 
@@ -525,6 +560,10 @@ _KNOWN_NO_PLAN_ERRORS: dict[str, tuple[tuple[str, ...], str]] = {
     # z.ai answers 当前用户不存在coding plan ("the current user has no coding plan")
     # when the account has no active GLM coding plan (lapsed, cancelled or never bought).
     "zai": (("不存在", "coding plan"), "z.ai: this account has no coding plan"),
+    "googleaiultra": (
+        ("hermes usage unavailable",),
+        "Sign in with `hermes auth add google-ai-ultra` (or disable Google AI Ultra in CodexBar).",
+    ),
 }
 
 
@@ -620,7 +659,7 @@ def _collect_codexbar_impl(
     provider_list = _normalize_providers(providers)
     # Tool funding identities map to CodexBar's vendor query names, never to
     # another tool's subscription provider (Pi is OpenAI API, not Codex OAuth).
-    query_aliases = {"omp": "claudeplatform", "pi": "openai"}
+    query_aliases = {"omp": "claudeplatform", "pi": "openai", "gemini-app": "gemini"}
     provider_list = list(dict.fromkeys(query_aliases.get(p, p) if p is not None else None for p in provider_list))
     # "enabled" / "all" discovers the catalog. An explicit provider list does not,
     # and must not gain a Bedrock Cost Explorer call it did not ask for.
@@ -730,6 +769,8 @@ def _collect_codexbar_impl(
         # for "enabled providers" in one call that it resolves serially.
         discovered = _parse_enabled_providers(catalog())
         if discovered:
+            if "openai" in discovered and "pi" in discovered:
+                discovered = [p for p in discovered if p != "pi"]
             provider_list = discovered
 
     if skip_providers:
@@ -867,8 +908,14 @@ def _collect_live(
         rows = outcome if isinstance(outcome, list) else [outcome]
         for row in rows:
             if isinstance(row, dict):
+                row_provider = str(row.get("provider", "")).strip().lower()
+                if (
+                    row_provider == "pi"
+                    and str(row.get("source") or "").strip().casefold() == "local"
+                    and not isinstance((row.get("usage") or {}).get("providerCost"), dict)
+                ):
+                    continue
                 if provider_arg is not None:
-                    row_provider = str(row.get("provider", "")).strip().lower()
                     if row_provider and canonical_provider(row_provider) != canonical_provider(provider_arg):
                         continue
                 account = _from_row(row)
@@ -1570,6 +1617,162 @@ def _openai_api_from_row(row: dict[str, Any]) -> AccountUsage:
     )
 
 
+_USD_CELL_RE = re.compile(r"(?P<sign1>-?)\s*\$\s*(?P<sign2>-?)(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?)")
+
+
+def _parse_usd_cell(text: Any) -> float | None:
+    """Parse a USD amount such as ``$206.16``, ``$-5.00``, or ``-$5.00`` (ignoring ``/unit`` rates)."""
+    if not isinstance(text, str):
+        return None
+    match = _USD_CELL_RE.search(text)
+    if not match:
+        return None
+    if re.match(r"\s*/", text[match.end() :]):
+        return None
+    if match.group("sign1") and match.group("sign2"):
+        return None
+    try:
+        value = float(match.group("num").replace(",", ""))
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        return None
+    if match.group("sign1") == "-" or match.group("sign2") == "-":
+        value = -value
+    return value
+
+
+def _xai_api_from_row(row: dict[str, Any]) -> AccountUsage:
+    """Parse CodexBar's xAI Management API billing row (prepaid, postpaid est., 30d spend)."""
+    usage_value = row.get("usage")
+    usage: dict[str, Any] = usage_value if isinstance(usage_value, dict) else {}
+    identity_value = usage.get("identity")
+    identity: dict[str, Any] = identity_value if isinstance(identity_value, dict) else {}
+    cost = usage.get("providerCost")
+    cost = cost if isinstance(cost, dict) else {}
+    token_usage = usage.get("tokenUsage")
+    token_usage = token_usage if isinstance(token_usage, dict) else {}
+    account = _display_account(row.get("account") or usage.get("accountEmail") or identity.get("accountEmail"))
+    source_tag = str(row.get("source") or "auto")
+    updated = parse_dt(usage.get("updatedAt") or cost.get("updatedAt") or token_usage.get("updatedAt"))
+
+    prepaid_balance: float | None = None
+    live_remaining: float | None = None
+    last_30d: float | None = None
+    for section in usage.get("details") or []:
+        if not isinstance(section, dict):
+            continue
+        for item in section.get("rows") or []:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip().casefold()
+            amount = _parse_usd_cell(item.get("value"))
+            if amount is None:
+                continue
+            if label == "prepaid balance" and prepaid_balance is None:
+                prepaid_balance = amount
+            elif label.startswith("live remaining") and live_remaining is None:
+                live_remaining = amount
+            elif label.startswith("last 30 days") and last_30d is None:
+                last_30d = amount
+
+    if prepaid_balance is None and "prepaid" in str(cost.get("period") or "").casefold():
+        raw_used = cost.get("used")
+        if not isinstance(raw_used, bool):
+            parsed = _f(raw_used)
+            if parsed is not None and math.isfinite(parsed) and cost.get("currencyCode") == "USD":
+                prepaid_balance = parsed
+
+    if last_30d is None and token_usage.get("currencyCode") in (None, "USD"):
+        raw_30d = token_usage.get("last30DaysCostUSD")
+        if not isinstance(raw_30d, bool):
+            parsed = _f(raw_30d)
+            if parsed is not None and math.isfinite(parsed) and parsed >= 0:
+                last_30d = parsed
+
+    if prepaid_balance is None and live_remaining is None and last_30d is None:
+        return AccountUsage(
+            source="codexbar",
+            provider="xai",
+            account=account,
+            billing_kind=BillingKind.PAYG_API,
+            credits_label="xAI API billing",
+            error="xAI Management API returned no billing data",
+            raw=row,
+            collected_at=updated,
+        )
+
+    notes = [f"Live data fetched by CodexBar via {source_tag}."]
+    if prepaid_balance is not None:
+        notes.append(f"Prepaid balance: ${prepaid_balance:.2f}.")
+    if live_remaining is not None:
+        sign = "-" if live_remaining < 0 else ""
+        notes.append(f"Live remaining (est.): {sign}${abs(live_remaining):.2f}.")
+    if last_30d is not None:
+        notes.append(f"Last 30 days spend: ${last_30d:.2f}.")
+
+    raw_copy = {
+        **row,
+        "xai_billing": {
+            "prepaid_usd": prepaid_balance,
+            "live_remaining_usd": live_remaining,
+            "last_30d_usd": last_30d,
+        },
+    }
+    effective_remaining = live_remaining if live_remaining is not None else prepaid_balance
+    if effective_remaining is not None and effective_remaining > 0:
+        return AccountUsage(
+            source="codexbar",
+            provider="xai",
+            account=account,
+            plan="Prepaid credits",
+            billing_kind=BillingKind.PREPAID_BALANCE,
+            windows=[],
+            balance_usd=effective_remaining,
+            spent_usd=last_30d,
+            usage_credits=(
+                UsageCredits(used=last_30d, remaining=effective_remaining, currency="USD")
+                if last_30d is not None
+                else None
+            ),
+            credits_label="xAI API billing",
+            notes=notes,
+            raw=raw_copy,
+            collected_at=updated,
+        )
+    if (live_remaining is not None and live_remaining < 0) or (last_30d is not None and last_30d > 0):
+        spent = last_30d if last_30d is not None else 0.0
+        return AccountUsage(
+            source="codexbar",
+            provider="xai",
+            account=account,
+            plan="Last 30 days",
+            billing_kind=BillingKind.PAYG_API,
+            windows=[],
+            balance_usd=None,
+            spent_usd=last_30d,
+            usage_credits=UsageCredits(used=spent, limit=None, remaining=None, currency="USD"),
+            credits_label="xAI API billing",
+            notes=notes,
+            raw=raw_copy,
+            collected_at=updated,
+        )
+    return AccountUsage(
+        source="codexbar",
+        provider="xai",
+        account=account,
+        plan="Prepaid credits",
+        billing_kind=BillingKind.PREPAID_BALANCE,
+        windows=[],
+        balance_usd=prepaid_balance if prepaid_balance is not None else 0.0,
+        spent_usd=last_30d,
+        credits_label="xAI API billing",
+        notes=notes,
+        raw=raw_copy,
+        collected_at=updated,
+    )
+
+
 def _offline_error_row(provider: str, row: dict[str, Any], diagnostic: str | None) -> AccountUsage:
     usage_value = row.get("usage")
     usage: dict[str, Any] = usage_value if isinstance(usage_value, dict) else {}
@@ -1588,6 +1791,8 @@ def _offline_error_row(provider: str, row: dict[str, Any], diagnostic: str | Non
 
 def _from_row(row: dict[str, Any]) -> AccountUsage:
     provider = str(row.get("provider") or "unknown").lower()
+    if provider == "gemini":
+        provider = "gemini-app"
     if provider in ("claudeplatform", "claude-platform"):
         omp = _omp_from_claudeplatform_row(row)
         if omp is not None:
@@ -1642,6 +1847,9 @@ def _from_row(row: dict[str, Any]) -> AccountUsage:
     diagnostic = raw_diagnostic.strip() if isinstance(raw_diagnostic, str) and raw_diagnostic.strip() else None
     if _row_is_offline(row):
         return _offline_error_row(provider, row, diagnostic)
+
+    if provider == "xai":
+        return _xai_api_from_row(row)
 
     rate_labels = row.get("rateWindowLabels")
     rate_labels = rate_labels if isinstance(rate_labels, dict) else None
@@ -2338,6 +2546,15 @@ def _slot_label(
             return "GitHub Copilot weekly quota"
         if kind == "5h":
             return "GitHub Copilot session quota"
+    if provider == "gemini-app":
+        kind = _block_window_kind(block)
+        if kind == "5h":
+            return "Gemini app 5-hour"
+        if kind == "weekly":
+            return "Gemini app weekly"
+        if kind == "monthly":
+            return "Gemini app monthly"
+        return f"Gemini app quota {index}"
     slot_labels = _SLOT_LABELS.get(provider)
     if slot_labels:
         return slot_labels[index - 1]

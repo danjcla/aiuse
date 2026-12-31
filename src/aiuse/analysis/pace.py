@@ -429,6 +429,11 @@ def independent_pool_key(
         and (window_id == "codex-api-credits" or (label or "").casefold() == "openai api credits")
     ):
         return "codex_openai_api"
+    wid = (window_id or "").strip().casefold()
+    if "-3p-" in wid or "claude-gpt" in wid or "claude_gpt" in wid:
+        return "claude_gpt"
+    if provider is not None and canonical_provider(provider) == "gemini-app":
+        return None
     text = (label or "").casefold()
     if not text:
         return None
@@ -439,9 +444,14 @@ def independent_pool_key(
         or "non-gemini" in text
         or "nongemini" in text
         or "non gemini" in text
+        or (
+            provider is not None
+            and canonical_provider(provider) == "antigravity"
+            and ("claude" in text or "gpt" in text)
+        )
     ):
         return "claude_gpt"
-    if "gemini" in text or "-gemini-" in (window_id or "").casefold():
+    if "gemini" in text or "-gemini-" in wid:
         return gemini_pool_family(label, window_id)
     return None
 

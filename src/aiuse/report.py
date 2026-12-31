@@ -793,6 +793,25 @@ def _api_inventory_note(account: AccountUsage) -> str:
         limit = float(uc.limit) if uc is not None and uc.limit is not None and uc.limit > 0 else None
         label = "AWS total" if (account.bedrock_billing or {}).get("scope") == "aws_account" else "PAYG"
         return dollar_meter("up", label, spent, limit) + _bedrock_as_of(account)
+    if canonical_provider(account.provider) == "xai":
+        xai_billing = (account.raw or {}).get("xai_billing") if isinstance(account.raw, dict) else None
+        prepaid_usd = xai_billing.get("prepaid_usd") if isinstance(xai_billing, dict) else None
+        live_remaining_usd = xai_billing.get("live_remaining_usd") if isinstance(xai_billing, dict) else None
+        if account.billing_kind == BillingKind.PAYG_API:
+            spent = account.spent_usd
+            if spent is None and account.usage_credits is not None:
+                spent = account.usage_credits.used
+            parts = [dollar_meter("up", "last 30d", float(spent or 0.0))]
+            if prepaid_usd is not None:
+                parts.append(f"${float(prepaid_usd):.2f} prepaid")
+            if live_remaining_usd is not None and float(live_remaining_usd) < 0:
+                parts.append(f"${abs(float(live_remaining_usd)):.2f} postpaid est.")
+            return " · ".join(parts)
+        if account.balance_usd is not None:
+            parts = [dollar_meter("down", "prepaid", float(account.balance_usd))]
+            if account.spent_usd is not None and account.spent_usd > 0:
+                parts.append(f"↑ ${float(account.spent_usd):.2f} last 30d")
+            return " · ".join(parts)
     if _account_is_spend_up_payg(account):
         uc = account.usage_credits
         assert uc is not None and uc.used is not None
@@ -1030,7 +1049,7 @@ def _short_account(account: str | None) -> str:
     the same short name twice is worse than a long one.
     """
     text = (account or "").strip()
-    if not text or text.casefold() == "default":
+    if not text or text.casefold() in ("default", "codexbar"):
         return "—"
     if "@" in text:
         domain = text.split("@", 1)[1]

@@ -35,6 +35,30 @@ Releases before 3.9.0 are in the
 
 ### Fixed
 
+- CodexBar `gemini` (`Gemini app`) now maps to its own canonical provider
+  `gemini-app` (display `gemini-app`, vendor `google`, pool
+  `google:gemini_app`), so it no longer collides with `antigravity` as a
+  conflicting duplicate `gemini` row (while `[plans.gemini]` round-tripping
+  remains intact).
+- Antigravity `antigravity-quota-summary-3p-*` windows and CodexBar 0.88.3's
+  `"Claude 5-hour"` / `"Claude weekly"` labels map to `claude_gpt` (matrix
+  `SCOPE = claude/gpt`) and stay on slot 1 in widget-snapshot matching.
+- CodexBar `xai` Management API rows (live and widget-snapshot) now parse
+  prepaid balance, postpaid estimate, and 30-day spend under `xai-api`
+  (`xai:xai_api`) instead of showing `Xai` with `no usage data`.
+- CodexBar `venice` displays as lowercase `venice` with synthetic
+  `account="codexbar"` rendered as `—` in ACCT; `googleaiultra` displays as
+  `google-ai-ultra` with an actionable `hermes auth add google-ai-ultra` error.
+- CodexBar's local `pi` tracker (`source="local"` without `providerCost`) is
+  dropped from discovery when `openai` is enabled and skipped during live and
+  widget-snapshot collection so it cannot emit a spurious `OpenAI API costs
+UNKNOWN` error; widget-snapshot `openai` entries without `providerCost` now
+  recover 30-day spend from `tokenUsage.last30DaysCostUSD`.
+- `grok_billing` now selects `auth.x.ai` / `accounts.x.ai` entries ahead of
+  foreign entries such as `cursor::session` (fixing HTTP 401 when Cursor sits
+  first in `~/.grok/auth.json`) and falls back to `certifi`'s CA bundle when
+  Python's default verify path has no `cafile` (fixing TLS failures under
+  standalone `uv tool` Python on NixOS).
 - Claude API credits now distinguish CodexBar sign-in and Keychain failures
   from missing grant data. Failed lookups no longer inherit an old grant expiry.
 - Agent-reported exhaustion notes with a strictly later `resets_at` now extend
@@ -583,7 +607,7 @@ plan_monthly_price * 100, min_percent, max_percent)`, so a $199.99 plan
   window. `gemini-4-argon*` maps to `gemini_argon` only when the account
   reports an Argon-own window (Google AI Pro did); on Google AI Ultra, where
   Carbon, Neon, Hydrogen and Argon draw the one shared Gemini pool, it maps to
-  `gemini`, the Gemini `models_hint` drops its "except gemini-4-argon*", and an
+  `gemini`, the Gemini `models_hint` drops its "except gemini-4-argon\*", and an
   Argon refusal note or ACP turn applies to the shared pool instead of a pool
   that does not exist (schema 1.8; `docs/antigravity-pools.md`).
 

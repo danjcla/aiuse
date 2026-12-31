@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import tempfile
 import urllib.error
 import urllib.parse
@@ -147,6 +148,28 @@ def _read_auth() -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _is_xai_host(url_or_host: Any) -> bool:
+    if not isinstance(url_or_host, str) or not url_or_host.strip():
+        return False
+    raw = url_or_host.strip()
+    host = urllib.parse.urlsplit(raw if "://" in raw else f"https://{raw}").hostname or ""
+    host = host.casefold()
+    return host == "x.ai" or host.endswith(".x.ai")
+
+
+def _is_foreign_auth_entry(scope: str, entry: dict[str, Any]) -> bool:
+    if scope.strip().casefold().startswith("cursor::"):
+        return True
+    for field in ("oidc_issuer", "api_origin"):
+        value = entry.get(field)
+        if isinstance(value, str) and value.strip():
+            raw = value.strip()
+            host = (urllib.parse.urlsplit(raw if "://" in raw else f"https://{raw}").hostname or "").casefold()
+            if host and not (host == "x.ai" or host.endswith(".x.ai")):
+                return True
+    return False
+
+
 def _select_auth_entry(auth: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     preferred_scopes = (
         "https://auth.x.ai::",
@@ -159,10 +182,34 @@ def _select_auth_entry(auth: dict[str, Any]) -> tuple[str, dict[str, Any]] | Non
             if isinstance(token, str) and token.strip():
                 return scope, entry
     for scope, entry in auth.items():
-        if isinstance(entry, dict):
-            token = entry.get("key")
-            if isinstance(token, str) and token.strip():
-                return scope, entry
+        if not isinstance(entry, dict):
+            continue
+        token = entry.get("key")
+        if not (isinstance(token, str) and token.strip()):
+            continue
+        if scope.startswith(("https://auth.x.ai::", "https://accounts.x.ai")) or _is_xai_host(entry.get("oidc_issuer")):
+            return scope, entry
+    for scope, entry in auth.items():
+        if not isinstance(entry, dict):
+            continue
+        token = entry.get("key")
+        if isinstance(token, str) and token.strip() and not _is_foreign_auth_entry(scope, entry):
+            return scope, entry
+    return None
+
+
+def _tls_context() -> ssl.SSLContext | None:
+    """Return a certifi CA context when Python's default verify path has no cafile."""
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile and Path(paths.cafile).is_file():
+        return None
+    try:
+        import certifi
+    except ImportError:
+        return None
+    cafile = certifi.where()
+    if cafile and Path(cafile).is_file():
+        return ssl.create_default_context(cafile=cafile)
     return None
 
 
@@ -239,8 +286,11 @@ def _refresh_oidc_token(entry: dict[str, Any], timeout: float) -> dict[str, Any]
         },
         method="POST",
     )
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if (ctx := _tls_context()) is not None:
+        kwargs["context"] = ctx
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310  # nosemgrep
+        with urllib.request.urlopen(req, **kwargs) as resp:  # nosec B310  # nosemgrep
             payload = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
         return None
@@ -284,8 +334,13 @@ def _email_from_auth() -> str | None:
     auth = _read_auth()
     if not auth:
         return None
-    for entry in auth.values():
-        if isinstance(entry, dict):
+    selected = _select_auth_entry(auth)
+    if selected is not None:
+        email = selected[1].get("email")
+        if isinstance(email, str) and email.strip():
+            return email.strip()
+    for scope, entry in auth.items():
+        if isinstance(entry, dict) and not _is_foreign_auth_entry(scope, entry):
             email = entry.get("email")
             if isinstance(email, str) and email.strip():
                 return email.strip()
@@ -314,8 +369,11 @@ def _fetch_billing(token: str, timeout: float) -> dict[str, Any]:
             "Accept": "application/json",
         },
     )
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if (ctx := _tls_context()) is not None:
+        kwargs["context"] = ctx
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310  # nosemgrep
+        with urllib.request.urlopen(req, **kwargs) as resp:  # nosec B310  # nosemgrep
             body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         raise CollectorError(f"Grok billing HTTP {exc.code}") from exc

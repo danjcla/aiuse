@@ -323,7 +323,7 @@ def test_collect_grok_refreshes_expired_oidc_token_and_persists(tmp_path, monkey
 
     monkeypatch.setattr(
         "urllib.request.urlopen",
-        lambda _req, timeout=15.0: _FakeResp(
+        lambda _req, timeout=15.0, context=None: _FakeResp(
             {"access_token": "fresh-token", "refresh_token": "new-refresh", "expires_in": 3600}
         ),
     )
@@ -394,3 +394,117 @@ def test_refresh_oidc_token_rejects_non_https_issuer():
     )
     with pytest.raises(CollectorError):
         raise CollectorError("Grok billing HTTP 401")
+
+
+def test_collect_grok_prefers_xai_entry_over_cursor_session(tmp_path, monkeypatch):
+    auth_file = tmp_path / "auth.json"
+    future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    auth_file.write_text(
+        json.dumps(
+            {
+                "cursor::session": {
+                    "key": "cursor-token",
+                    "email": "cursor@example.com",
+                    "oidc_issuer": "https://cursor.com",
+                    "api_origin": "https://api2.cursor.sh",
+                    "expires_at": future,
+                },
+                "https://auth.x.ai::client-xai-1": {
+                    "key": "xai-token",
+                    "email": "user@example.com",
+                    "oidc_issuer": "https://auth.x.ai",
+                    "oidc_client_id": "client-xai-1",
+                    "expires_at": future,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    seen_tokens: list[str] = []
+
+    def fake_fetch(token: str, _timeout: float) -> dict:
+        seen_tokens.append(token)
+        return _billing_payload({"prepaidBalance": {"val": 500}})
+
+    monkeypatch.setattr("aiuse.collectors.grok._fetch_billing", fake_fetch)
+
+    accounts = collect_grok(timeout=5)
+    assert seen_tokens == ["xai-token"]
+    assert len(accounts) == 1
+    assert accounts[0].account == "user@example.com"
+
+
+def test_collect_grok_ignores_cursor_only_auth(tmp_path, monkeypatch):
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                "cursor::session": {
+                    "key": "cursor-token",
+                    "oidc_issuer": "https://cursor.com",
+                    "api_origin": "https://api2.cursor.sh",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    called = False
+
+    def fake_fetch(_token: str, _timeout: float) -> dict:
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr("aiuse.collectors.grok._fetch_billing", fake_fetch)
+
+    assert collect_grok(timeout=5) == []
+    assert not called
+
+
+def test_tls_context_falls_back_to_certifi_when_system_cafile_missing(tmp_path, monkeypatch):
+    import ssl
+    from types import SimpleNamespace
+
+    from aiuse.collectors import grok
+
+    cafile = tmp_path / "ca.pem"
+    cafile.write_text("dummy", encoding="utf-8")
+
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: SimpleNamespace(cafile=str(cafile)))
+    assert grok._tls_context() is None
+
+    sentinel = object()
+    seen: dict[str, object] = {}
+
+    def fake_create(*, cafile: str):
+        seen["cafile"] = cafile
+        return sentinel
+
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: SimpleNamespace(cafile=None))
+    monkeypatch.setattr(ssl, "create_default_context", fake_create)
+    monkeypatch.setattr("certifi.where", lambda: str(cafile))
+
+    assert grok._tls_context() is sentinel
+    assert seen["cafile"] == str(cafile)
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _FakeResp:
+        def read(self) -> bytes:
+            return b'{"config": {}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def fake_urlopen(_req, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _FakeResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    assert grok._fetch_billing("tok", 5.0) == {"config": {}}
+    assert captured_kwargs["context"] is sentinel

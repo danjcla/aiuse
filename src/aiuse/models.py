@@ -156,6 +156,10 @@ PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     "sipb": "mit-sipb-llms",
     "typesafe": "jev/typesafe",
     "googledeveloper": "Googledeveloper",
+    "gemini-app": "gemini-app",
+    "googleaiultra": "google-ai-ultra",
+    "venice": "venice",
+    "xai": "xai-api",
 }
 
 # Any provider spelling that may reach us — vendor ids from collectors, external
@@ -190,6 +194,11 @@ PROVIDER_ID_ALIASES: dict[str, str] = {
     "codewhale": "deepseek",  # CodeWhale, formerly DeepSeek-TUI: the TUI that spends DeepSeek's balance
     "codew": "deepseek",
     "gemini": "antigravity",
+    "gemini-web": "gemini-app",
+    "gemini_app": "gemini-app",
+    "google-ai-ultra": "googleaiultra",
+    "google_ai_ultra": "googleaiultra",
+    "xai-api": "xai",
     "meta": "muse",
     "muse-spark": "muse",
     "muse-code": "muse",
@@ -296,6 +305,8 @@ def provider_cli_binary(provider: str, *, source: str | None = None) -> str | No
 # Billing vendor authority keyed by canonical provider id (Schema 1.6+).
 PROVIDER_VENDORS: dict[str, str] = {
     "antigravity": "google",
+    "gemini-app": "google",
+    "googleaiultra": "google",
     "claude": "anthropic",
     "omp": "anthropic",
     "codex": "openai",
@@ -310,6 +321,8 @@ PROVIDER_VENDORS: dict[str, str] = {
     "rfab": "rfab",
     "bedrock": "aws",
     "sipb": "sipb",
+    "venice": "venice",
+    "xai": "xai",
 }
 
 # Client harnesses/transports that can spend each canonical provider's pool.
@@ -371,6 +384,12 @@ def provider_pool_id(provider: str, pool_family: str | None = None) -> str:
         return f"{vendor}:{'zen' if family in ('', 'default', 'zen') else family}"
     if key == "bedrock":
         return f"{vendor}:{'bedrock' if family in ('', 'default') else family}"
+    if key == "gemini-app":
+        return f"{vendor}:{'gemini_app' if family in ('', 'default') else family}"
+    if key == "googleaiultra":
+        return f"{vendor}:{'google_ai_ultra' if family in ('', 'default') else family}"
+    if key == "xai":
+        return f"{vendor}:{'xai_api' if family in ('', 'default') else family}"
     return f"{vendor}:{family or 'default'}"
 
 

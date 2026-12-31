@@ -107,6 +107,8 @@ SEMANTICS: dict[str, Any] = {
         "antigravity/gemini": "google:gemini",
         "antigravity/gemini_argon": "google:gemini_argon",
         "antigravity/claude_gpt": "google:claude_gpt",
+        "gemini-app": "google:gemini_app",
+        "googleaiultra": "google:google_ai_ultra",
         "cursor/auto": "cursor:auto",
         "cursor/third_party": "cursor:third_party",
         "cursor/grok_bot": "grok:default",
@@ -120,6 +122,8 @@ SEMANTICS: dict[str, Any] = {
         "rfab": "rfab:default",
         "bedrock": "aws:bedrock",
         "sipb": "sipb:default",
+        "venice": "venice:default",
+        "xai": "xai:xai_api",
     },
     "aiuse_version": "the aiuse build (package version) that COLLECTED the data, schema 1.7 additive; on an envelope or snapshot it is the build that took the readings, which is not necessarily the build serving them (a cache file keeps its collector's version). Absent or null means unknown: records written by 5.1.3 or earlier never carry it. Use it to find, discount or recompute data collected by a build with a known bug (docs/data-corrections.md)",
     "vendor": "billing vendor authority (schema 1.6 additive bridge; e.g. anthropic, openai, google, cursor)",
@@ -219,6 +223,7 @@ _FAMILY_RULES: dict[str, list[tuple[str, str, str]]] = {
     ],
     "antigravity": [
         ("claude/gpt", "claude_gpt", "agy models — claude-* / gpt-* models draw this pool"),
+        ("claude", "claude_gpt", "agy models — claude-* / gpt-* models draw this pool"),
         ("gemini", "gemini", _GEMINI_SHARED_HINT),
     ],
     # z.ai credits nest: the 5-hour window refreshes on its own clock inside the
@@ -411,14 +416,18 @@ def window_family(provider: str, label: str, window_id: str | None = None) -> tu
     if not rules:
         return None, None
     low = str(label).lower()
-    if provider == "antigravity" and "claude/gpt" not in low:
-        from aiuse.analysis.pace import gemini_frontier_name
+    if provider == "antigravity":
+        wid = (window_id or "").strip().casefold()
+        if "-3p-" in wid or "claude-gpt" in wid or "claude_gpt" in wid:
+            return "claude_gpt", "agy models — claude-* / gpt-* models draw this pool"
+        if "claude" not in low:
+            from aiuse.analysis.pace import gemini_frontier_name
 
-        # Before the label needles: an id that names a frontier model decides even
-        # when the label lacks "gemini" (matrix/history keys already do).
-        name = gemini_frontier_name(label, window_id)
-        if name:
-            return f"gemini_{name}", _GEMINI_FRONTIER_HINTS.get(name, f"gemini-*-{name}* draws this pool")
+            # Before the label needles: an id that names a frontier model decides even
+            # when the label lacks "gemini" (matrix/history keys already do).
+            name = gemini_frontier_name(label, window_id)
+            if name:
+                return f"gemini_{name}", _GEMINI_FRONTIER_HINTS.get(name, f"gemini-*-{name}* draws this pool")
     for needle, family, hint in rules:
         if needle in low:
             return family, hint
