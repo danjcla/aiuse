@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from aiuse.secretspec import ensure_manifest
@@ -78,7 +81,16 @@ def test_launchd_refresh_wrapper_runs_both_pools_even_when_first_fails(tmp_path)
         encoding="utf-8",
     )
     sudo_stub.chmod(0o755)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "AIUSE_BIN": "/a/aiuse", "CALL_LOG": str(log)}
+    path_dirs: list[str] = [str(bin_dir)]
+    for candidate in (shutil.which("bash"), shutil.which("env"), sys.executable):
+        if candidate:
+            parent = str(Path(os.path.realpath(candidate)).parent)
+            if parent not in path_dirs:
+                path_dirs.append(parent)
+    for standard in ("/usr/bin", "/bin"):
+        if standard not in path_dirs:
+            path_dirs.append(standard)
+    env = {"PATH": ":".join(path_dirs), "AIUSE_BIN": "/a/aiuse", "CALL_LOG": str(log)}
 
     res_ok = subprocess.run([str(wrapper)], env=env, capture_output=True, text=True, check=False)  # noqa: S603
     assert res_ok.returncode == 0

@@ -1,10 +1,25 @@
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 
 def _root() -> Path:
     return Path(__file__).resolve().parents[1]
+
+
+def _minimal_path(bin_dir: Path) -> str:
+    dirs: list[str] = [str(bin_dir)]
+    for cmd in ("bash", "env", "sh"):
+        found = shutil.which(cmd)
+        if found:
+            parent = str(Path(os.path.realpath(found)).parent)
+            if parent not in dirs:
+                dirs.append(parent)
+    for standard in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+        if standard not in dirs:
+            dirs.append(standard)
+    return ":".join(dirs)
 
 
 def _stub(path: Path, body: str = "exit 0") -> None:
@@ -27,11 +42,12 @@ def test_install_deps_check_accepts_supported_set_without_deprecated_tools(tmp_p
 
     env = os.environ | {
         "HOME": str(home),
-        "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": _minimal_path(bin_dir),
         "FAKE_FORMULA": str(formula),
     }
+    bash = shutil.which("bash") or "bash"
     result = subprocess.run(
-        ["bash", str(root / "packaging" / "install-deps.sh"), "--check"],
+        [bash, str(root / "packaging" / "install-deps.sh"), "--check"],
         cwd=root,
         env=env,
         text=True,
@@ -53,9 +69,10 @@ def test_install_deps_check_reports_a_missing_supported_tool(tmp_path):
     for command in ("codexbar", "tokscale", "curl"):
         _stub(bin_dir / command)
 
-    env = os.environ | {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin"}
+    env = os.environ | {"HOME": str(home), "PATH": _minimal_path(bin_dir)}
+    bash = shutil.which("bash") or "bash"
     result = subprocess.run(
-        ["bash", str(root / "packaging" / "install-deps.sh"), "--check"],
+        [bash, str(root / "packaging" / "install-deps.sh"), "--check"],
         cwd=root,
         env=env,
         text=True,
